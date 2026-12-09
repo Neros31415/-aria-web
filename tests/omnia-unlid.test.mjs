@@ -288,10 +288,42 @@ test("probe script: catalog, identity, tool round-trip, usage — never prints t
   const lines = [];
   const out = await probe({ baseUrl: base + "/v1", key: KEY, modelId: MODEL_ID, log: (l) => lines.push(l), timeoutMs: 2000 });
   assert.equal(out.ok, true, lines.join("\n"));
-  assert.equal(out.results.length, 7);
+  assert.equal(out.results.length, 8);
   assert.doesNotMatch(lines.join("\n"), new RegExp(KEY));
   handler = (e, res) => e.path === "/v1/models" ? reply(res, { data: [] }) : reply(res, completion("OK", { model: "other-model" }));
   assert.equal((await probe({ baseUrl: base + "/v1", key: KEY, modelId: MODEL_ID, log: () => {}, timeoutMs: 2000 })).ok, false);
+});
+
+test("probe: provider-namespaced identity is accepted consistently in completion and stream", async () => {
+  const ns = "unlid/" + MODEL_ID;
+  handler = (e, res) => {
+    if (e.path === "/v1/models") return realisticUnlid(e, res);
+    if (e.body.stream) { res.writeHead(200, { "Content-Type": "text/event-stream" }); res.write("data: " + JSON.stringify({ model: ns, choices: [{ delta: { content: "OK" }, finish_reason: "stop" }] }) + "\n\n"); return res.end("data: [DONE]\n\n"); }
+    const last = e.body.messages.at(-1);
+    if (e.body.tools && last.role !== "tool") return reply(res, completion(null, { model: ns, tool_calls: [call("k1", "calculate", { expression: "48*1957" })] }));
+    return reply(res, completion(last.role === "tool" ? "Le résultat est 93936." : "OK", { model: ns }));
+  };
+  const lines = [];
+  const out = await probe({ baseUrl: base + "/v1", key: KEY, modelId: MODEL_ID, log: (l) => lines.push(l), timeoutMs: 2000 });
+  assert.equal(out.ok, true, lines.join("\n"));
+  const reasoning = out.results.find((r) => r.name === "stream reasoning delta");
+  assert.equal(reasoning.ok, false, "no reasoning delta in this stream");
+  assert.equal(reasoning.blocking, false, "unexposed reasoning is informational, never a failure");
+  assert.match(lines.join("\n"), /INFO  stream reasoning delta/);
+  handler = (e, res) => e.body?.stream ? (res.writeHead(200, { "Content-Type": "text/event-stream" }), res.write("data: " + JSON.stringify({ model: "proxy/" + MODEL_ID, choices: [{ delta: { content: "OK" } }] }) + "\n\n"), res.end("data: [DONE]\n\n")) : realisticUnlid(e, res);
+  const bad = await probe({ baseUrl: base + "/v1", key: KEY, modelId: MODEL_ID, log: () => {}, timeoutMs: 2000 });
+  assert.equal(bad.ok, false);
+  assert.equal(bad.results.find((r) => r.name === "stream identity + content").ok, false, "untrusted namespace rejected in stream");
+});
+
+test("probe: truncated or malformed streams fail", async () => {
+  handler = (e, res) => e.body?.stream ? (res.writeHead(200, { "Content-Type": "text/event-stream" }), res.end("data: " + JSON.stringify({ model: MODEL_ID, choices: [{ delta: { content: "Bonj" } }] }) + "\n\n")) : realisticUnlid(e, res);
+  const cut = await probe({ baseUrl: base + "/v1", key: KEY, modelId: MODEL_ID, log: () => {}, timeoutMs: 2000 });
+  assert.equal(cut.ok, false);
+  assert.equal(cut.results.find((r) => r.name === "stream termination").ok, false, "no [DONE] and no finish_reason");
+  handler = (e, res) => e.body?.stream ? (res.writeHead(200, { "Content-Type": "text/event-stream" }), res.write("data: {not json\n\n"), res.write("data: " + JSON.stringify({ model: MODEL_ID, choices: [{ delta: { content: "OK" } }] }) + "\n\n"), res.end("data: [DONE]\n\n")) : realisticUnlid(e, res);
+  const broken = await probe({ baseUrl: base + "/v1", key: KEY, modelId: MODEL_ID, log: () => {}, timeoutMs: 2000 });
+  assert.equal(broken.results.find((r) => r.name === "stream identity + content").ok, false, "malformed chunk detected");
 });
 
 test("smoke script passes against the Worker wired to the mock provider (staging rehearsal)", async () => {

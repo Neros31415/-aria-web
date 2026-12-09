@@ -2,17 +2,23 @@
 //   1. the model is listed by GET /v1/models (and tool support if exposed)
 //   2. a completion answers with the exact model identity
 //   3. a native tool call round-trip works (calculate → tool result → answer)
-//   4. streaming preserves model identity and exposes reasoning + content deltas
+//   4. streaming preserves model identity, delivers content deltas and terminates cleanly
+//      (reasoning deltas are reported as INFO: a provider that does not expose reasoning
+//      is not the same as a model that does not reason, so it never fails the probe)
 //   5. usage is reported and cost is computed
 // Usage: UNLID_API_KEY=ul-… node scripts/omnia-unlid-probe.mjs [--base https://api.unlid.ai/v1] [--model deepseek-v4.1-flash-abliterated]
-// Never prints the key. Exit code 0 only if every check passes.
-import { completeAcross } from "../cloudflare/omnia-provider.mjs";
+// Never prints the key. Exit code 0 only if every blocking check passes.
+import { completeAcross, identityMatches } from "../cloudflare/omnia-provider.mjs";
 
-export async function probe({ baseUrl, key, modelId, fetchImpl = fetch, timeoutMs = 90_000, log = console.log }) {
-  const model = { id: "probe", modelId, endpoint: baseUrl, apiKeySecret: "K", toolCalling: true, requireIdentity: true, timeoutMs, retries: 1, pricing: { inputUsdPerM: 0.13, outputUsdPerM: 0.48, cachedInputUsdPerM: 0.02 } };
+export async function probe({ baseUrl, key, modelId, provider = "unlid", fetchImpl = fetch, timeoutMs = 90_000, log = console.log }) {
+  // provider must match the staging registry so identity rules are identical to production code paths
+  const model = { id: "probe", provider, modelId, endpoint: baseUrl, apiKeySecret: "K", toolCalling: true, requireIdentity: true, timeoutMs, retries: 1, pricing: { inputUsdPerM: 0.13, outputUsdPerM: 0.48, cachedInputUsdPerM: 0.02 } };
   const env = { K: key };
   const results = [];
-  const check = (name, ok, detail) => { results.push({ name, ok, detail }); log(`${ok ? "PASS" : "FAIL"}  ${name}${detail ? " — " + detail : ""}`); };
+  const check = (name, ok, detail, { blocking = true } = {}) => {
+    results.push({ name, ok, detail, blocking });
+    log(`${ok ? "PASS" : blocking ? "FAIL" : "INFO"}  ${name}${detail ? " — " + detail : ""}`);
+  };
   // 1. catalog
   try {
     const r = await fetchImpl(baseUrl.replace(/\/+$/, "") + "/models", { headers: { Authorization: "Bearer " + key } });
@@ -32,17 +38,26 @@ export async function probe({ baseUrl, key, modelId, fetchImpl = fetch, timeoutM
       signal: AbortSignal.timeout(timeoutMs)
     });
     const raw = await r.text();
-    const chunks = raw.split(/\r?\n/).filter((line) => line.startsWith("data:")).map((line) => line.slice(5).trim()).filter((line) => line && line !== "[DONE]").map((line) => { try { return JSON.parse(line); } catch { return null; } }).filter(Boolean);
+    const dataLines = raw.split(/\r?\n/).filter((line) => line.startsWith("data:")).map((line) => line.slice(5).trim()).filter(Boolean);
+    const done = dataLines.includes("[DONE]");
+    const payloads = dataLines.filter((line) => line !== "[DONE]");
+    const chunks = payloads.map((line) => { try { return JSON.parse(line); } catch { return null; } }).filter(Boolean);
+    const malformed = payloads.length - chunks.length;
     const reported = chunks.map((chunk) => chunk.model).filter((value) => typeof value === "string");
-    const identityOk = reported.length > 0 && reported.every((value) => value.toLowerCase() === modelId.toLowerCase() || value.toLowerCase() === "unlid/" + modelId.toLowerCase());
-    const deltas = chunks.flatMap((chunk) => chunk.choices || []).map((choice) => choice.delta || {});
+    // same rule as the adapter: exact id, configured provider namespace or explicit alias
+    const identityOk = reported.length > 0 && reported.every((value) => identityMatches(value, model) === null);
+    const choices = chunks.flatMap((chunk) => chunk.choices || []);
+    const deltas = choices.map((choice) => choice.delta || {});
     const contentOk = deltas.some((delta) => typeof delta.content === "string" && delta.content.length > 0);
     const reasoningOk = deltas.some((delta) => (typeof delta.reasoning_content === "string" && delta.reasoning_content.length > 0) || (typeof delta.reasoning === "string" && delta.reasoning.length > 0));
-    check("stream identity + content", r.ok && identityOk && contentOk, r.ok ? `chunks=${chunks.length} model=${reported[0] || "missing"}` : "HTTP " + r.status);
-    check("stream reasoning delta", r.ok && reasoningOk, reasoningOk ? "reasoning delta present" : "no reasoning delta observed");
+    const finish = choices.map((choice) => choice.finish_reason).find((v) => typeof v === "string") || null;
+    check("stream identity + content", r.ok && identityOk && contentOk && malformed === 0, r.ok ? `chunks=${chunks.length} malformed=${malformed} model=${reported[0] || "missing"}` : "HTTP " + r.status);
+    check("stream termination", r.ok && (done || !!finish), r.ok ? `[DONE]=${done} finish_reason=${finish ?? "none"}` : "HTTP " + r.status);
+    check("stream reasoning delta", r.ok && reasoningOk, reasoningOk ? "reasoning delta present" : "no reasoning delta exposed by the provider (not proof of absent reasoning)", { blocking: false });
   } catch (e) {
     check("stream identity + content", false, e.message);
-    check("stream reasoning delta", false, e.message);
+    check("stream termination", false, e.message);
+    check("stream reasoning delta", false, e.message, { blocking: false });
   }
   // 4. tool round-trip
   const tools = [{ type: "function", function: { name: "calculate", description: "Évalue une expression arithmétique.", parameters: { type: "object", additionalProperties: false, properties: { expression: { type: "string" } }, required: ["expression"] } } }];
@@ -60,7 +75,7 @@ export async function probe({ baseUrl, key, modelId, fetchImpl = fetch, timeoutM
   }
   // 5. usage / cost
   check("usage reported", !!usage && usage.input > 0, usage ? `in=${usage.input} out=${usage.output} cached=${usage.cached} reasoning=${usage.reasoning} cost≈$${(cost ?? 0).toFixed(6)}` : "absent");
-  return { ok: results.every((r) => r.ok), results };
+  return { ok: results.every((r) => r.ok || !r.blocking), results };
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
