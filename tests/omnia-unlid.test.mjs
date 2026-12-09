@@ -276,7 +276,7 @@ import { smoke } from "../scripts/omnia-smoke.mjs";
 const realisticUnlid = (e, res) => {
   if (e.path === "/v1/models") return reply(res, { object: "list", data: [{ id: MODEL_ID, supports_tools: true, context_length: 1048576, available: true }] });
   const b = e.body;
-  if (b.stream) { res.writeHead(200, { "Content-Type": "text/event-stream" }); res.write("data: " + JSON.stringify({ model: MODEL_ID, choices: [{ delta: { content: "Bonjour" } }] }) + "\n\n"); res.write("data: " + JSON.stringify({ model: MODEL_ID, choices: [], usage: { prompt_tokens: 20, completion_tokens: 2 } }) + "\n\n"); return res.end("data: [DONE]\n\n"); }
+  if (b.stream) { res.writeHead(200, { "Content-Type": "text/event-stream" }); res.write("data: " + JSON.stringify({ model: MODEL_ID, choices: [{ delta: { reasoning_content: "Je raisonne.", content: "Bonjour" } }] }) + "\n\n"); res.write("data: " + JSON.stringify({ model: MODEL_ID, choices: [], usage: { prompt_tokens: 20, completion_tokens: 2 } }) + "\n\n"); return res.end("data: [DONE]\n\n"); }
   const last = b.messages.at(-1);
   if (b.tools && last.role !== "tool") return reply(res, completion(null, { tool_calls: [call("k1", "calculate", { expression: "48*1957" })] }));
   if (last.role === "tool") return reply(res, completion("Le résultat est 93936."));
@@ -288,7 +288,7 @@ test("probe script: catalog, identity, tool round-trip, usage — never prints t
   const lines = [];
   const out = await probe({ baseUrl: base + "/v1", key: KEY, modelId: MODEL_ID, log: (l) => lines.push(l), timeoutMs: 2000 });
   assert.equal(out.ok, true, lines.join("\n"));
-  assert.equal(out.results.length, 5);
+  assert.equal(out.results.length, 7);
   assert.doesNotMatch(lines.join("\n"), new RegExp(KEY));
   handler = (e, res) => e.path === "/v1/models" ? reply(res, { data: [] }) : reply(res, completion("OK", { model: "other-model" }));
   assert.equal((await probe({ baseUrl: base + "/v1", key: KEY, modelId: MODEL_ID, log: () => {}, timeoutMs: 2000 })).ok, false);
