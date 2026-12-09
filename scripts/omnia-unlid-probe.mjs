@@ -2,7 +2,8 @@
 //   1. the model is listed by GET /v1/models (and tool support if exposed)
 //   2. a completion answers with the exact model identity
 //   3. a native tool call round-trip works (calculate → tool result → answer)
-//   4. usage is reported and cost is computed
+//   4. streaming preserves model identity and exposes reasoning + content deltas
+//   5. usage is reported and cost is computed
 // Usage: UNLID_API_KEY=ul-… node scripts/omnia-unlid-probe.mjs [--base https://api.unlid.ai/v1] [--model deepseek-v4.1-flash-abliterated]
 // Never prints the key. Exit code 0 only if every check passes.
 import { completeAcross } from "../cloudflare/omnia-provider.mjs";
@@ -22,7 +23,28 @@ export async function probe({ baseUrl, key, modelId, fetchImpl = fetch, timeoutM
   // 2. identity
   const a = await completeAcross(env, [model], { messages: [{ role: "user", content: "Réponds uniquement : OK" }], maxTokens: 50, temperature: 0 }, { fetchImpl });
   check("completion + strict identity", a.ok, a.ok ? `model=${a.parsed.reportedModel} trace=${a.traceId}` : `${a.lastError || a.error}`);
-  // 3. tool round-trip
+  // 3. Streaming: validate HTTP, exact model identity, content and reasoning deltas.
+  try {
+    const r = await fetchImpl(baseUrl.replace(/\\/+$/, "") + "/chat/completions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: "Bearer " + key },
+      body: JSON.stringify({ model: modelId, messages: [{ role: "user", content: "Réponds brièvement et utilise ton raisonnement." }], max_tokens: 120, temperature: 0, stream: true, stream_options: { include_usage: true } }),
+      signal: AbortSignal.timeout(timeoutMs)
+    });
+    const raw = await r.text();
+    const chunks = raw.split(/\\r?\\n/).filter((line) => line.startsWith("data:")).map((line) => line.slice(5).trim()).filter((line) => line && line !== "[DONE]").map((line) => { try { return JSON.parse(line); } catch { return null; } }).filter(Boolean);
+    const reported = chunks.map((chunk) => chunk.model).filter((value) => typeof value === "string");
+    const identityOk = reported.length > 0 && reported.every((value) => value.toLowerCase() === modelId.toLowerCase() || value.toLowerCase() === "unlid/" + modelId.toLowerCase());
+    const deltas = chunks.flatMap((chunk) => chunk.choices || []).map((choice) => choice.delta || {});
+    const contentOk = deltas.some((delta) => typeof delta.content === "string" && delta.content.length > 0);
+    const reasoningOk = deltas.some((delta) => (typeof delta.reasoning_content === "string" && delta.reasoning_content.length > 0) || (typeof delta.reasoning === "string" && delta.reasoning.length > 0));
+    check("stream identity + content", r.ok && identityOk && contentOk, r.ok ? `chunks=${chunks.length} model=${reported[0] || "missing"}` : "HTTP " + r.status);
+    check("stream reasoning delta", r.ok && reasoningOk, reasoningOk ? "reasoning delta present" : "no reasoning delta observed");
+  } catch (e) {
+    check("stream identity + content", false, e.message);
+    check("stream reasoning delta", false, e.message);
+  }
+  // 4. tool round-trip
   const tools = [{ type: "function", function: { name: "calculate", description: "Évalue une expression arithmétique.", parameters: { type: "object", additionalProperties: false, properties: { expression: { type: "string" } }, required: ["expression"] } } }];
   const messages = [{ role: "system", content: "Utilise l'outil calculate pour tout calcul." }, { role: "user", content: "Combien font 48 × 1957 ? Utilise l'outil." }];
   const t1 = await completeAcross(env, [model], { messages, tools, maxTokens: 400, temperature: 0 }, { fetchImpl });
@@ -36,7 +58,7 @@ export async function probe({ baseUrl, key, modelId, fetchImpl = fetch, timeoutM
     check("tool result round-trip", t2.ok && /93[\s., ]?936/.test(t2.parsed.content || ""), t2.ok ? (t2.parsed.content || "").slice(0, 80) : t2.lastError);
     if (t2.ok) { usage = t2.parsed.usage; cost = (cost || 0) + (t2.parsed.costUsd || 0); }
   }
-  // 4. usage / cost
+  // 5. usage / cost
   check("usage reported", !!usage && usage.input > 0, usage ? `in=${usage.input} out=${usage.output} cached=${usage.cached} reasoning=${usage.reasoning} cost≈$${(cost ?? 0).toFixed(6)}` : "absent");
   return { ok: results.every((r) => r.ok), results };
 }
