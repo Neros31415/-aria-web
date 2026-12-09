@@ -19,7 +19,15 @@ const cfg = (model, key) => (Number.isFinite(model?.[key]) ? model[key] : PROVID
 /** Strict identity: exact id (case-insensitive, optional "provider/" prefix) or an explicitly accepted alias. */
 export function identityMatches(reported, model) {
   if (typeof reported !== "string" || !reported) return model.requireIdentity === true ? "model_identity_missing" : null;
-  const norm = (s) => s.trim().toLowerCase().replace(/^[a-z0-9_.-]+\//, "");
+  const providerPrefix = typeof model.provider === "string" && model.provider.trim()
+    ? model.provider.trim().toLowerCase() + "/"
+    : null;
+  const norm = (value) => {
+    const normalized = value.trim().toLowerCase();
+    return providerPrefix && normalized.startsWith(providerPrefix)
+      ? normalized.slice(providerPrefix.length)
+      : normalized;
+  };
   const accepted = [model.modelId, ...(Array.isArray(model.acceptedIdentities) ? model.acceptedIdentities : [])].map(norm);
   return accepted.includes(norm(reported)) ? null : "model_identity_mismatch";
 }
