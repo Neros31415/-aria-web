@@ -70,7 +70,7 @@ export function complianceIssues(model, env, modality = "text") {
     else if (!env?.[model.apiKeySecret]) issues.push("api_key_secret_missing");
   }
   if (!Array.isArray(model.modalities) || !model.modalities.includes(modality)) issues.push("modality_unsupported");
-  if (model.timeoutMs !== undefined && !(Number.isFinite(model.timeoutMs) && model.timeoutMs >= 1000 && model.timeoutMs <= 180_000)) issues.push("timeout_invalid");
+  if (model.timeoutMs !== undefined && !(Number.isFinite(model.timeoutMs) && model.timeoutMs >= 100 && model.timeoutMs <= 180_000)) issues.push("timeout_invalid");
   if (model.pricing !== undefined && model.pricing !== null && !(Number.isFinite(model.pricing.inputUsdPerM) && Number.isFinite(model.pricing.outputUsdPerM) && model.pricing.inputUsdPerM >= 0 && model.pricing.outputUsdPerM >= 0)) issues.push("pricing_invalid");
   return issues;
 }

@@ -1,0 +1,133 @@
+name: OMNIA staging (manual only)
+
+# Manual, staging-only operations for the Unlid integration. Nothing here runs on push.
+# Production (Worker "aria-brain") is never targeted: the config and every step are pinned to aria-brain-staging.
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "probe | preflight | deploy | smoke"
+        required: true
+        type: choice
+        options: [probe, preflight, deploy, smoke]
+      runs_kv_id:
+        description: "ID du namespace KV OMNIA_RUNS (staging) — requis pour deploy"
+        required: false
+        type: string
+      mark_verified:
+        description: "Marquer le modèle Unlid comme vérifié (décision humaine, seulement si la sonde réussit dans ce run)"
+        required: false
+        type: boolean
+        default: false
+      confirm:
+        description: "Tapez DEPLOY-STAGING pour autoriser un déploiement"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: omnia-staging
+  cancel-in-progress: false
+
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Branch must be an omnia/* branch, never main
+        run: |
+          case "${GITHUB_REF_NAME}" in omnia/*) echo "ok: ${GITHUB_REF_NAME}";; *) echo "Refusé : branche ${GITHUB_REF_NAME}"; exit 1;; esac
+
+  probe:
+    needs: guard
+    if: inputs.action == 'probe' || inputs.action == 'deploy'
+    runs-on: ubuntu-latest
+    environment: staging
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - name: Direct provider probe (catalog, identity, tool round-trip, usage)
+        env:
+          UNLID_API_KEY: ${{ secrets.UNLID_API_KEY }}
+        run: node scripts/omnia-unlid-probe.mjs
+
+  preflight:
+    needs: guard
+    if: inputs.action == 'preflight' || inputs.action == 'deploy'
+    runs-on: ubuntu-latest
+    environment: staging
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - name: Unit + integration tests
+        run: node --test tests/*.test.mjs
+      - name: Inject OMNIA_RUNS id (if provided)
+        if: inputs.runs_kv_id != ''
+        env: { RUNS_ID: "${{ inputs.runs_kv_id }}" }
+        run: |
+          [[ "$RUNS_ID" =~ ^[0-9a-f]{32}$ ]] || { echo "ID KV invalide"; exit 1; }
+          sed -i "s/REPLACE_WITH_OMNIA_RUNS_STAGING_ID/$RUNS_ID/" wrangler.omnia-staging.json
+      - name: Compare with the live staging Worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: node scripts/omnia-staging-preflight.mjs
+
+  deploy:
+    needs: [probe, preflight]
+    if: inputs.action == 'deploy' && inputs.confirm == 'DEPLOY-STAGING'
+    runs-on: ubuntu-latest
+    environment: staging
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - name: Prepare staging config
+        env:
+          RUNS_ID: ${{ inputs.runs_kv_id }}
+          MARK: ${{ inputs.mark_verified }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          [[ "$RUNS_ID" =~ ^[0-9a-f]{32}$ ]] || { echo "runs_kv_id requis"; exit 1; }
+          sed -i "s/REPLACE_WITH_OMNIA_RUNS_STAGING_ID/$RUNS_ID/" wrangler.omnia-staging.json
+          node -e '
+            const fs=require("fs"); const c=JSON.parse(fs.readFileSync("wrangler.omnia-staging.json","utf8"));
+            if (c.name!=="aria-brain-staging") process.exit(1);
+            if (process.env.MARK==="true") { const r=JSON.parse(c.vars.OMNIA_MODEL_REGISTRY);
+              r.models[0].verification={status:"verified",verifiedAt:new Date().toISOString().slice(0,10),verifiedBy:process.env.ACTOR,evidence:"omnia-unlid-probe passed in workflow run "+process.env.GITHUB_RUN_ID};
+              c.vars.OMNIA_MODEL_REGISTRY=JSON.stringify(r); }
+            fs.writeFileSync("wrangler.omnia-staging.json",JSON.stringify(c,null,2));'
+          node scripts/omnia-staging-preflight.mjs
+        # preflight re-run here also checks the injected values
+      - name: Set staging secrets first (values never printed)
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          UNLID_API_KEY: ${{ secrets.UNLID_API_KEY }}
+          OMNIA_RUN_SECRET: ${{ secrets.OMNIA_RUN_SECRET }}
+        run: |
+          printf '%s' "$UNLID_API_KEY" | npx --yes wrangler@3 secret put OMNIA_PROVIDER_KEY_UNLID --name aria-brain-staging
+          printf '%s' "$OMNIA_RUN_SECRET" | npx --yes wrangler@3 secret put OMNIA_RUN_SECRET --name aria-brain-staging
+
+      - name: Deploy to aria-brain-staging only
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: npx --yes wrangler@3 deploy -c wrangler.omnia-staging.json
+  smoke:
+    needs: guard
+    if: inputs.action == 'smoke'
+    runs-on: ubuntu-latest
+    environment: staging
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - name: Smoke test the deployed staging Worker
+        env:
+          OMNIA_BASE: https://aria-brain-staging.quentineros-sevesi.workers.dev
+          OMNIA_TOKEN: ${{ secrets.OMNIA_STAGING_TOKEN }}
+        run: node scripts/omnia-smoke.mjs

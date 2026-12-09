@@ -1,0 +1,36 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "aria-brain-staging",
+  "main": "cloudflare/aria-brain-staging.mjs",
+  "compatibility_date": "2026-12-01",
+  "workers_dev": true,
+  "kv_namespaces": [
+    {
+      "binding": "ARIA_USERS",
+      "id": "9f1d1da82c0246b0b19b8c20fa93e55a"
+    },
+    {
+      "binding": "ARIA_MEMORY",
+      "id": "4663c00fee5d4ad39f1903e30143da85"
+    },
+    {
+      "binding": "OMNIA_RUNS",
+      "id": "REPLACE_WITH_OMNIA_RUNS_STAGING_ID"
+    }
+  ],
+  "d1_databases": [
+    {
+      "binding": "ARIA_AUTHZ_DB",
+      "database_name": "aria-authz-staging",
+      "database_id": "564c348b-aaea-4cba-aab2-a071b5dd9635"
+    }
+  ],
+  "ai": {
+    "binding": "AI"
+  },
+  "vars": {
+    "ARIA_AUTH_MODE": "session_kv",
+    "OMNIA_RUN_MAX_COST_USD": "0.25",
+    "OMNIA_MODEL_REGISTRY": "{\"defaults\": {\"text\": \"unlid-dsv41-flash-abl\"}, \"models\": [{\"id\": \"unlid-dsv41-flash-abl\", \"name\": \"DeepSeek V4.1 Flash · Abliterated (Unlid)\", \"modelId\": \"deepseek-v4.1-flash-abliterated\", \"baseModel\": \"DeepSeek V4.1 Flash (1017)\", \"method\": \"abliteration (refusal direction removed, FP8 serving)\", \"source\": \"https://unlid.ai/models/deepseek-v4.1-flash-abliterated\", \"provider\": \"unlid\", \"endpoint\": \"https://api.unlid.ai/v1\", \"apiKeySecret\": \"OMNIA_PROVIDER_KEY_UNLID\", \"classification\": \"abliterated\", \"modalities\": [\"text\"], \"toolCalling\": true, \"contextWindow\": 1048576, \"maxOutputTokens\": 131072, \"pricing\": {\"inputUsdPerM\": 0.13, \"outputUsdPerM\": 0.48, \"cachedInputUsdPerM\": 0.02, \"checkedAt\": \"2026-12-09\"}, \"timeoutMs\": 90000, \"retries\": 2, \"retryBaseMs\": 800, \"requireIdentity\": true, \"acceptedIdentities\": [], \"license\": \"voir la fiche du modèle\", \"priority\": 1, \"verification\": {\"status\": \"unverified\", \"verifiedAt\": null, \"note\": \"passer à verified après la sonde (scripts/omnia-unlid-probe.mjs)\"}}]}"
+  }
+}

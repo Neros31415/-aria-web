@@ -4,7 +4,7 @@ Statuses: PLANNED · IN DEVELOPMENT · IMPLEMENTED · TESTED · VERIFIED · BLOC
 TESTED = automated test observed passing (Node unit tests and/or headless Chrome, iPhone 393×852 viewport, mocked providers).
 VERIFIED = working against real providers on a physical iPhone. **Nothing is VERIFIED yet.**
 
-Last update: 2026-12-09 — cycle 3, branch `omnia/cycle-3` (built on `omnia/cycle-2` ← `omnia/foundation`).
+Last update: 2026-12-09 — cycle 4, branch `omnia/cycle-4` (← cycle-3 ← cycle-2 ← foundation).
 
 ## Intelligence (server — `cloudflare/`)
 | Feature | Module | Status | Evidence | Limits / blockers | Next |
@@ -79,6 +79,18 @@ Last update: 2026-12-09 — cycle 3, branch `omnia/cycle-3` (built on `omnia/cyc
 | Multi-tile relief (3×3 Terrarium tiles, 97×97 grid, partial-load tolerant) | TESTED (mocked tiles) | browser e2e 9/9 tiles | z14 only | Adaptive zoom |
 | Session persistence (IndexedDB: geometry, edits, hidden, selection, view) | TESTED | browser e2e: reload keeps height 150 m and hidden element | Device-local | Server sync |
 | Touch: pinch/twist 2D & 3D, double-tap zoom, long-press inspect | TESTED (CDP touch events) | browser e2e | Not yet on a physical device | Device tuning |
+
+## Real provider (cycle 4 — `cloudflare/omnia-provider.mjs`)
+| Feature | Status | Evidence | Limits / blockers | Next |
+|---|---|---|---|---|
+| Unlid OpenAI-compatible adapter (shared by /chat, streaming, agents) | TESTED (local HTTP mock) | `tests/omnia-unlid.test.mjs` | No real call yet | Probe with real key |
+| Server-side auth, key never sent to browser | TESTED | key absent from SSE, /models, errors | — | — |
+| Idempotent retries (same Idempotency-Key), backoff, retry-after, timeouts | TESTED | timeout→retry, 502→429→200, long retry-after refused | — | — |
+| Error classes (401, 402, 404, 429 rate/budget, 503 model_paused, 400 context) | TESTED | per-code tests | — | — |
+| Strict identity (exact id / explicit aliases, missing identity rejected) | TESTED | unit + HTTP + streaming first chunk | Real echo string unconfirmed | Probe |
+| Native tool_calls, tool results round-trip, multi-step | TESTED | requests inspected on the mock | — | — |
+| Usage + cost (cached/reasoning tokens, provider-reported cost wins) and per-run cost budget | TESTED | cost arithmetic + cost_budget_exhausted | Prices are config, re-check | — |
+| Unlid model connected on staging | BLOCKED | — | Needs API key, KV `OMNIA_RUNS`, GitHub secrets, explicit authorization | `docs/OMNIA-STAGING-UNLID.md` |
 
 ## Not started
 Automation engine · research engine · data workspace · desktop companion · image/video/3D generation · permission levels L1–L5 runtime.
