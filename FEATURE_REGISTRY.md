@@ -4,7 +4,7 @@ Statuses: PLANNED · IN DEVELOPMENT · IMPLEMENTED · TESTED · VERIFIED · BLOC
 TESTED = automated test observed passing (Node unit tests and/or headless Chrome, iPhone 393×852 viewport, mocked providers).
 VERIFIED = working against real providers on a physical iPhone. **Nothing is VERIFIED yet.**
 
-Last update: 2026-12-09 — cycle 2, branch `omnia/cycle-2` (built on `omnia/foundation`).
+Last update: 2026-12-09 — cycle 3, branch `omnia/cycle-3` (built on `omnia/cycle-2` ← `omnia/foundation`).
 
 ## Intelligence (server — `cloudflare/`)
 | Feature | Module | Status | Evidence | Limits / blockers | Next |
@@ -47,6 +47,38 @@ Last update: 2026-12-09 — cycle 2, branch `omnia/cycle-2` (built on `omnia/fou
 | Geometry: area, perimeter, footprint, volume, mean/max height | TESTED | unit + e2e | Spherical approximation | — |
 | Natural-language map commands (tools + local parser) | TESTED (mocked model) | e2e | Needs a tool-capable compliant model in production | — |
 | Export GeoJSON / SVG / PNG | TESTED (GeoJSON) | e2e | GLB missing | Phase 5 |
+
+## Cognitive engine (cycle 3 — `cloudflare/omnia-cognitive.mjs`, `omnia-agent-routes.mjs`)
+| Feature | Status | Evidence | Limits / blockers | Next |
+|---|---|---|---|---|
+| Recursive tool loop (plan → act → observe → correct → answer) | TESTED | unit: loop, self-correction after tool error | Model calls are non-streaming inside the loop | Stream the final answer |
+| Executable agents (orchestrator, map-analyst, planner, archivist, assistant) with objectives, tool lists, levels | TESTED | unit + worker e2e | Agent prompts are static | Per-agent tuning |
+| Permissions L1–L5 (agent level ∩ user autonomy), schema validation, unknown tools refused | TESTED | unit: denied / invalid / unknown never execute | — | — |
+| Confirmation for sensitive tools (memory_forget) | TESTED | worker e2e: refusal keeps memory, approval deletes; browser e2e confirm UI | Only one L5 tool today | More destructive tools behind L5 |
+| Delegation / multi-agent orchestration (depth ≤ 2, frame stack) | TESTED | worker e2e: orchestrator → planner → client tool → resume → synthesis | Sequential delegation (no parallel agents) | Parallel sub-runs |
+| Client tools inside the loop via signed suspend/resume (HMAC, owner-bound, 15 min TTL) | TESTED | tamper / owner / expiry tests; browser e2e results fed back | Requires `OMNIA_RUN_SECRET` | — |
+| Limits: steps 14, tool calls 30, tokens 80k, repeat 3, consecutive errors 4, 25 s slices with auto-resume | TESTED | unit tests per limit | Token count relies on provider usage | Cost budget in € |
+| Full action journal (SSE trace + KV `OMNIA_RUNS`, `/agent/runs`) | TESTED | worker e2e: trace persisted across segments; browser runs tab | Requires `OMNIA_RUNS` binding | Retention policy UI |
+| Persistent memory: user + per-agent namespaces, lexical search | TESTED | consent gate, namespace isolation, ranking tests | Lexical (no embeddings model) | Compliant embeddings |
+| Automatic conversation summarization (compliant model) + persisted summary | TESTED | worker e2e; browser e2e (client sends summary + recent turns) | Summary quality depends on model | — |
+| Safe arithmetic tool (no eval) | TESTED | unit incl. rejection cases | — | — |
+
+## Multimodal layer (cycle 3 — `cloudflare/omnia-media.mjs`, Lab)
+| Feature | Status | Evidence | Limits | Next |
+|---|---|---|---|---|
+| Unified media contract + `/media/capabilities` (compliant routing per modality) | TESTED | unit + worker test | — | — |
+| Image generation (OpenAI-compatible `/images/generations`) | TESTED (mocked provider) | unit + browser e2e | Needs a compliant image model | Image editing adapter |
+| Speech-to-text (`/audio/transcriptions`, multipart) | TESTED (mocked) | unit | Recording UI untested in headless (no mic) | Device test |
+| Text-to-speech (`/audio/speech`) | TESTED (mocked) | unit | — | — |
+| Video, 3D reconstruction, image editing | PLANNED (contract only) | unit: explicit 501 `adapter_not_implemented` | No standard wire format | Provider-specific async adapters |
+
+## Map engine (cycle 3)
+| Feature | Status | Evidence | Limits | Next |
+|---|---|---|---|---|
+| GLB export (per-building nodes, OSM ids, heights, Y-up meters) | TESTED | unit (round-trip, bounds) + browser e2e (edited height in file) | No terrain mesh in GLB | Terrain mesh export |
+| Multi-tile relief (3×3 Terrarium tiles, 97×97 grid, partial-load tolerant) | TESTED (mocked tiles) | browser e2e 9/9 tiles | z14 only | Adaptive zoom |
+| Session persistence (IndexedDB: geometry, edits, hidden, selection, view) | TESTED | browser e2e: reload keeps height 150 m and hidden element | Device-local | Server sync |
+| Touch: pinch/twist 2D & 3D, double-tap zoom, long-press inspect | TESTED (CDP touch events) | browser e2e | Not yet on a physical device | Device tuning |
 
 ## Not started
 Automation engine · research engine · data workspace · desktop companion · image/video/3D generation · permission levels L1–L5 runtime.

@@ -18,7 +18,7 @@ jobs:
           node-version: 22
       - name: Syntax
         run: |
-          for f in omnia/omnia.js omnia/map.js omnia/map3d.js omnia/geo.js omnia/sw.js cloudflare/*.mjs; do node --check "$f"; done
+          for f in omnia/*.js cloudflare/*.mjs; do node --check "$f"; done
       - name: Manifest
         run: node -e 'const m=JSON.parse(require("fs").readFileSync("omnia/manifest.webmanifest","utf8")); if (m.display!=="standalone"||!m.icons.length) process.exit(1)'
       - name: Tests

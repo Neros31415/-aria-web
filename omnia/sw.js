@@ -1,7 +1,7 @@
 // OMNIA service worker — caches the application shell only.
 // Never caches API responses, conversations or third-party map data.
-const CACHE = "omnia-shell-v2";
-const SHELL = ["./", "./index.html", "./omnia.css", "./omnia.js", "./map.js", "./map3d.js", "./geo.js", "./manifest.webmanifest",
+const CACHE = "omnia-shell-v3";
+const SHELL = ["./", "./index.html", "./omnia.css", "./omnia.js", "./map.js", "./map3d.js", "./geo.js", "./glb.js", "./store.js", "./manifest.webmanifest",
   "./icons/apple-touch-icon.png", "./icons/icon-192.png", "./icons/icon-512.png"];
 self.addEventListener("install", (e) => e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting())));
 self.addEventListener("activate", (e) => e.waitUntil(caches.keys()

@@ -51,6 +51,19 @@
       <!-- A. ASSISTANT -->
       <section id="env-assistant" class="env" data-env="assistant">
         <div id="thread" class="thread" aria-live="polite"></div>
+        <div class="agent-bar">
+          <label><span class="k">AGENT</span><select id="agentSelect" aria-label="Agent">
+            <option value="direct">Direct (streaming)</option>
+            <option value="assistant">Assistant</option>
+            <option value="orchestrator">Orchestrateur</option>
+            <option value="map-analyst">Analyste carto</option>
+            <option value="planner">Planificateur</option>
+            <option value="archivist">Archiviste</option>
+          </select></label>
+          <label><span class="k">AUTONOMIE</span><select id="autonomySelect" aria-label="Niveau d'autonomie">
+            <option value="1">1 · lecture</option><option value="2">2 · création</option><option value="3">3 · exécution</option><option value="5">5 · sensible (confirmations)</option>
+          </select></label>
+        </div>
         <div id="attachBar" class="attach-bar" hidden></div>
         <form id="composer" class="composer">
           <button type="button" id="attachBtn" class="icon" aria-label="Joindre une image" title="Joindre une image">
@@ -77,6 +90,19 @@
             <div class="row"><button class="chip" id="visionRun" disabled>Analyser</button><span id="visionState" class="muted"></span></div>
             <div id="visionOut" class="out"></div>
           </div>
+        </section>
+        <section class="lab-block">
+          <h3>GÉNÉRATION D'IMAGE</h3>
+          <div class="vision"><textarea id="imgPrompt" rows="2" placeholder="Décrivez l'image à générer…"></textarea>
+            <div class="row"><select id="imgSize" class="chip"><option>512x512</option><option selected>1024x1024</option></select><button class="chip" id="imgRun" disabled>Générer</button><span id="imgState" class="muted"></span></div>
+            <div id="imgOut" class="gallery"></div></div>
+        </section>
+        <section class="lab-block">
+          <h3>AUDIO</h3>
+          <div class="row"><button class="chip" id="sttRec" disabled>● Dicter (modèle conforme)</button><span id="sttState" class="muted"></span></div>
+          <div id="sttOut" class="out"></div>
+          <div class="row"><input id="ttsText" class="line" placeholder="Texte à lire…"><button class="chip" id="ttsRun" disabled>Lire</button></div>
+          <span id="ttsState" class="muted"></span>
         </section>
         <section class="lab-block"><h3>AGENTS</h3><ul id="agentList" class="cap-list"></ul></section>
         <section class="lab-block"><h3>CAPACITÉS</h3><ul id="labList" class="cap-list"></ul></section>
@@ -112,6 +138,7 @@
             <button id="rotL" title="Pivoter">⟲</button>
             <button id="rotR" title="Pivoter">⟳</button>
             <button id="reliefBtn" class="on" title="Relief">⛰</button>
+            <button id="glbBtn" title="Exporter en GLB">⬇</button>
           </div>
           <div class="toolbar right" role="toolbar" aria-label="Actions">
             <button id="undoBtn" title="Annuler">↶</button>
@@ -124,14 +151,14 @@
         </div>
         <div class="panel">
           <nav class="tabs" role="tablist">
-            <button data-tab="selection" class="on">SÉLECTION</button><button data-tab="building">BÂTIMENT</button><button data-tab="tasks">TÂCHES</button><button data-tab="system">SYSTÈME</button>
+            <button data-tab="selection" class="on">SÉLECTION</button><button data-tab="building">BÂTIMENT</button><button data-tab="tasks">TÂCHES</button><button data-tab="runs">EXÉCUTIONS</button><button data-tab="system">SYSTÈME</button>
           </nav>
           <div class="tab" data-tab="selection">
             <div class="readout"><div><span class="k">AIRE</span><span id="mArea">—</span></div><div><span class="k">PÉRIMÈTRE</span><span id="mPerim">—</span></div><div><span class="k">BÂTIMENTS</span><span id="mCount">0</span></div><div><span class="k">VOLUME</span><span id="mVol">—</span></div></div>
             <p class="muted" id="mNote"></p>
             <div class="row">
               <button class="chip" id="expGeo">GeoJSON</button><button class="chip" id="expSvg">SVG</button><button class="chip" id="expPng">PNG</button>
-              <button class="chip" id="saveSel">Sauver</button><select id="restoreSel" class="chip" aria-label="Restaurer une sélection"><option value="">Restaurer…</option></select>
+              <button class="chip" id="saveSel">Sauver</button><button class="chip" id="forgetSession">Oublier la session</button><select id="restoreSel" class="chip" aria-label="Restaurer une sélection"><option value="">Restaurer…</option></select>
             </div>
           </div>
           <div class="tab" data-tab="building" hidden>
@@ -145,6 +172,11 @@
           <div class="tab" data-tab="tasks" hidden>
             <form id="taskForm" class="row task-form"><input id="taskInput" placeholder="Nouvelle tâche…" maxlength="140" autocomplete="off"><input id="taskDue" type="date" aria-label="Échéance"><button class="chip">Ajouter</button></form>
             <ul id="taskList" class="tasks"></ul>
+          </div>
+          <div class="tab" data-tab="runs" hidden>
+            <div class="row"><button class="chip" id="runsRefresh">Actualiser</button><span id="runsState" class="muted"></span></div>
+            <ul id="runList" class="tasks"></ul>
+            <ol id="runTrace" class="log"></ol>
           </div>
           <div class="tab" data-tab="system" hidden>
             <dl id="sysList" class="sys-grid"></dl>

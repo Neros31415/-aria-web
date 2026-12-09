@@ -68,3 +68,32 @@ Routing: hard filters = compliance, modality (vision if images), context window;
 
 ## Map engine
 `map.js` (2D, state owner: features, region, selectedIds, hidden, heights) ← shared → `map3d.js` (WebGL view: extrusion, terrain, picking). 3D rebuilds only when a geometry signature changes.
+
+---
+
+# Cycle 3 — Cognitive engine (branch `omnia/cycle-3`)
+
+```
+POST /agent/run {agent, autonomy 1–5, messages, summary?, memoryConsent, clientId, appState}
+  → [summary if history > ~3.5k tokens: compliant model, persisted with consent]
+  → drive(run): frame stack (depth ≤ 2)
+       model step (compliant + toolCalling only) → tool_calls queued
+       each call: permission (agent tools ∩ level ≤ min(agent level, autonomy)) → schema validation
+                  → loop guard (same call ×3) → execute:
+                     server: calculate · plan_update · memory_search/save · delegate (push frame)
+                     sensitive (L5): suspend kind=confirm
+                     client (map/UI): suspend kind=client_tools
+       limits: steps 14 · tool calls 30 · tokens 80k · 4 consecutive errors · 25 s slice → yield
+  → SSE: run · summary · step · model · thought · plan · tool_call · observation · delegate · delegate_result
+         · confirm · suspend{state=HMAC(run)} · answer · done | error
+POST /agent/continue {state, results | approvals}  (state verified: signature, owner, TTL)
+GET  /agent/runs, /agent/runs/:id  (journal in KV OMNIA_RUNS)
+```
+Agents: orchestrator (L3, delegates), map-analyst (L2, map tools), planner (L2), archivist (L5, memory incl. forget), assistant (L2).
+
+# Multimodal contract
+`GET /media/capabilities`, `POST /media/{image-generation|audio-stt|audio-tts|image-editing|video-generation|3d}`.
+Implemented adapters: OpenAI-compatible images / transcriptions / speech. Others return 501 until a provider adapter exists. All routed through the compliant registry by modality.
+
+# Map
+GLB writer (`omnia/glb.js`), 3×3 relief tiles, IndexedDB session (`omnia/store.js`), touch gestures (pinch/twist, double-tap, long-press).

@@ -388,6 +388,12 @@ export class GeoMap {
       if (this.pointers.size === 2) { this.draft = this.tool === "polygon" ? this.draft : null; this.gesture = this.twoFinger(); return; }
       const p = pos(e), w = this.toWorld(p);
       this.down = { p, w, view: { ...this.view }, t: performance.now() };
+      clearTimeout(this.pressTimer);
+      if (this.tool === "pan") this.pressTimer = setTimeout(() => {
+        if (!this.down || this.down.panning || this.pointers.size !== 1) return;
+        const hit = [...this.features].reverse().find((f) => f.kind === "building" && f.type === "polygon" && !this.hidden.has(f.id) && G.pointInRing(this.down.w, f.coords));
+        if (hit) { this.down.longPress = true; this.inspected = hit.id; this.log({ kind: "map.inspect", ok: true, detail: hit.name || "#" + hit.id }); this.draw(); this.onChange(); }
+      }, 550);
       if (this.tool === "lasso" || this.tool === "brush") this.draft = [w];
       if (this.tool === "rect") this.draft = [w, w, w, w];
       if (this.tool === "edit") this.dragVertex = this.nearestVertex(p);
@@ -416,8 +422,14 @@ export class GeoMap {
       if (this.pointers.size < 2) this.gesture = null;
       if (!this.down) return;
       const d = this.down; this.down = null;
+      clearTimeout(this.pressTimer);
       const p = pos(e);
-      if (d.panning) { this.onChange(); return; }
+      if (d.panning || d.longPress) { this.onChange(); return; }
+      if (this.tool === "pan" && e.pointerType === "touch") {
+        const now = performance.now(), last = this.lastTap;
+        this.lastTap = { t: now, p };
+        if (last && now - last.t < 320 && Math.hypot(p[0] - last.p[0], p[1] - last.p[1]) < 30) { this.lastTap = null; this.zoomAt(p, 0.5); return; }
+      }
       if (this.tool === "polygon") {
         const w = this.toWorld(p);
         this.draft = this.draft || [];
@@ -502,6 +514,28 @@ export class GeoMap {
   setOp(op) { this.op = op; this.onChange(); }
   rotate(delta) { this.view.rot += delta; this.draw(); this.onChange(); }
   resetNorth() { this.view.rot = 0; this.draw(); this.onChange(); }
+
+  // ── session persistence (IndexedDB via the app) ──
+  sessionSnapshot() {
+    return {
+      v: 1, savedAt: Date.now(), view: { ...this.view },
+      features: this.features.map(({ id, kind, type, coords, bbox, name, highway, height, heightSource }) => ({ id, kind, type, coords, bbox, name, highway, height, heightSource })),
+      edits: this.features.filter((f) => f.heightOverride != null).map((f) => [f.id, f.heightOverride]),
+      hidden: [...this.hidden], selectedIds: [...this.selectedIds], region: this.region, isolate: this.isolate, loadedKeys: [...this.loadedKeys]
+    };
+  }
+  restoreSession(s) {
+    if (!s || s.v !== 1 || !Array.isArray(s.features)) return false;
+    this.features = s.features;
+    const edits = new Map(s.edits || []);
+    for (const f of this.features) if (edits.has(f.id)) f.heightOverride = edits.get(f.id);
+    this.hidden = new Set(s.hidden || []); this.selectedIds = new Set(s.selectedIds || []);
+    this.region = Array.isArray(s.region) ? s.region : []; this.isolate = !!s.isolate;
+    this.loadedKeys = new Set(s.loadedKeys || []);
+    if (s.view) Object.assign(this.view, { cx: s.view.cx, cy: s.view.cy, res: s.view.res, rot: s.view.rot || 0 });
+    this.recomputeClip(); this.setStatus("ready", `${this.features.length} géométries (session restaurée)`); this.draw();
+    return true;
+  }
 
   // ── persistence of named selections (geometry only, no personal data) ──
   saveSelection(name) {

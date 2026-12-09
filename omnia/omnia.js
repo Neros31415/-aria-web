@@ -6,13 +6,17 @@ const DEFAULT_API = "https://aria-brain-staging.quentineros-sevesi.workers.dev";
 const PREFS_KEY = "omnia.prefs.v1";
 const THREAD_KEY = "omnia.thread.v1";
 const TASKS_KEY = "omnia.tasks.v1";
+const SUMMARY_KEY = "omnia.summary.v1";
+// Random device identifier (not a credential) used to scope legacy-mode memory.
+const CLIENT_ID = (() => { try { let id = localStorage.getItem("omnia.clientId"); if (!id) { id = crypto.randomUUID(); localStorage.setItem("omnia.clientId", id); } return id; } catch { return crypto.randomUUID(); } })();
 
 const readObj = (key, fallback) => { try { return { ...fallback, ...(JSON.parse(localStorage.getItem(key)) ?? {}) }; } catch { return fallback; } };
 const readArr = (key) => { try { const v = JSON.parse(localStorage.getItem(key)); return Array.isArray(v) ? v : []; } catch { return []; } };
 const store = (key, v) => { try { localStorage.setItem(key, JSON.stringify(v)); } catch {} };
 
 const state = {
-  prefs: readObj(PREFS_KEY, { apiBase: DEFAULT_API, mode: "fast", model: null, introSeen: false, allowDeviceVoice: false, stream: true, memoryConsent: false }),
+  prefs: readObj(PREFS_KEY, { apiBase: DEFAULT_API, mode: "fast", model: null, introSeen: false, allowDeviceVoice: false, stream: true, memoryConsent: false, agent: "direct", autonomy: 2 }),
+  summary: readObj(SUMMARY_KEY, { text: "", count: 0 }), media: null,
   token: null, health: null, registry: null, agents: null,
   thread: readArr(THREAD_KEY), tasks: readArr(TASKS_KEY),
   env: "assistant", busy: false, attachments: [], log: [],
@@ -145,7 +149,7 @@ async function checkHealth() {
     logTask({ kind: "brain.health", ok: r.ok, detail: r.ok ? (r.data.configured ? "configuré" : "non configuré") : "HTTP " + r.status, ms: Math.round(performance.now() - t0) });
   } catch { state.health = null; logTask({ kind: "brain.health", ok: false, detail: navigator.onLine ? "injoignable" : "hors ligne" }); }
   renderHud();
-  if (state.token) await Promise.all([loadRegistry(), loadAgents()]);
+  if (state.token) await Promise.all([loadRegistry(), loadAgents(), loadMedia()]);
   return state.health;
 }
 async function loadRegistry() {
@@ -155,6 +159,10 @@ async function loadRegistry() {
     logTask({ kind: "models.registry", ok: r.ok, detail: r.ok ? `${r.data.models.filter((m) => m.routable).length}/${r.data.models.length} routables` : "HTTP " + r.status });
   } catch { state.registry = null; }
   renderHud(); renderModels(); renderLab();
+}
+async function loadMedia() {
+  try { const r = await api("/media/capabilities", { timeout: 8000 }); state.media = r.ok ? Object.fromEntries(r.data.media.map((m) => [m.kind, m])) : null; } catch { state.media = null; }
+  renderLab();
 }
 async function loadAgents() {
   try { const r = await api("/agents", { timeout: 8000 }); state.agents = r.ok ? r.data.agents : null; } catch { state.agents = null; }
@@ -194,7 +202,9 @@ async function renderSystem() {
     ["MODE", state.prefs.mode.toUpperCase()], ["STREAMING", state.prefs.stream ? "actif" : "désactivé"], ["MÉMOIRE SERVEUR", state.prefs.memoryConsent ? "consentie" : "désactivée"],
     ["RÉSEAU", navigator.onLine ? "en ligne" : "hors ligne"], ["AFFICHAGE", isStandalone() ? "application installée" : "navigateur"],
     ["SERVICE WORKER", navigator.serviceWorker?.controller ? "actif" : "inactif"], ["STOCKAGE", storage],
-    ["WEBGL", map3d ? (map3d.unsupported ? "indisponible" : "actif") : "non chargé"], ["GÉOMÉTRIES", map ? map.features.length : 0]
+    ["WEBGL", map3d ? (map3d.unsupported ? "indisponible" : "actif") : "non chargé"], ["GÉOMÉTRIES", map ? map.features.length : 0],
+    ["RELIEF", map3d?.terrain ? `${map3d.terrain.tiles}/${map3d.terrain.of} tuiles` : "—"], ["SESSION CARTE", state.lastPersist ? "sauvée " + new Date(state.lastPersist).toLocaleTimeString("fr-FR", { hour12: false }) : "—"],
+    ["AGENT", state.prefs.agent], ["AUTONOMIE", state.prefs.autonomy], ["RÉSUMÉ CONVERSATION", state.summary.text ? `${state.summary.count} messages résumés` : "—"]
   ];
   $("sysList").replaceChildren(...rows.flatMap(([k, v]) => { const dt = document.createElement("dt"); dt.textContent = k; const dd = document.createElement("dd"); dd.textContent = v; return [dt, dd]; }));
 }
@@ -246,7 +256,7 @@ async function send(text) {
   const images = state.attachments.splice(0); renderAttachments();
   const msg = { role: "user", text, ...(images.length ? { images } : {}) };
   state.thread.push(msg); saveThread(); addBubble(msg);
-  await ask();
+  if (state.prefs.agent !== "direct" && !images.length) await runAgent(); else await ask();
 }
 function historyForServer() {
   const msgs = state.thread.filter((m) => m.role === "user" || m.role === "assistant").slice(-20);
@@ -264,7 +274,7 @@ async function ask() {
   view.body.innerHTML = '<span class="caret"></span>';
   const messages = historyForServer();
   const hasImages = messages.some((m) => Array.isArray(m.content));
-  const payload = { messages, mode: state.prefs.mode, model: state.prefs.model || undefined, memoryConsent: state.prefs.memoryConsent, appState: appState() };
+  const payload = { messages, mode: state.prefs.mode, model: state.prefs.model || undefined, memoryConsent: state.prefs.memoryConsent, clientId: CLIENT_ID, appState: appState() };
   const t0 = performance.now();
   state.metrics.requests++;
   let text = ""; const actions = []; let route = null, failed = null, usage = null;
@@ -317,6 +327,129 @@ function regenerate() {
   saveThread(); renderThread(); ask();
 }
 
+// ── Cognitive runs (/agent/run · /agent/continue) ──
+const TRACE_LABEL = {
+  step: (d) => `${d.agent} · étape ${d.n}`,
+  plan: (d) => "plan : " + d.steps.map((x) => `${{ todo: "○", doing: "◐", done: "●", failed: "×" }[x.status]} ${x.title}`).join(" · "),
+  delegate: (d) => `${d.from} → ${d.to} : ${d.task.slice(0, 80)}`,
+  delegate_result: (d) => `${d.from} ↩ ${d.text.slice(0, 80)}`,
+  tool_call: (d) => `${d.agent} ▸ ${d.name}${d.denied ? " refusé (" + d.denied + ")" : d.invalid ? " invalide (" + d.invalid + ")" : ""}`,
+  observation: (d) => `${d.name} ${d.ok ? "✓" : "× " + (d.result?.error || "")}`,
+  summary: (d) => d.text ? `résumé de ${d.replaced} messages${d.persisted ? " (mémorisé)" : ""}` : "résumé impossible : " + d.error,
+  thought: (d) => d.text.slice(0, 120), yield: () => "pause (budget temps) · reprise automatique"
+};
+function conversationForServer() {
+  const conv = state.thread.filter((m) => (m.role === "user" || m.role === "assistant") && m.text).map((m) => ({ role: m.role, content: m.text.slice(0, 4000) }));
+  const fresh = conv.slice(Math.min(state.summary.count, Math.max(0, conv.length - 1)));
+  while (fresh.length > 1 && fresh[0].role !== "user") fresh.shift();
+  return { all: conv.length, messages: fresh.slice(-40) };
+}
+async function runAgent() {
+  state.busy = true; renderHud();
+  const view = addBubble({ role: "assistant", text: "" });
+  view.el.querySelector(".tools").hidden = true;
+  view.body.innerHTML = '<span class="caret"></span>';
+  const trace = document.createElement("ol"); trace.className = "trace"; view.el.insertBefore(trace, view.acts);
+  const line = (txt, cls = "") => { const li = document.createElement("li"); li.className = cls; li.textContent = txt; trace.append(li); $("thread").scrollTop = $("thread").scrollHeight; };
+  const { all, messages } = conversationForServer();
+  const t0 = performance.now(); state.metrics.requests++;
+  let answer = "", failed = null, usage = null, runId = null, continuations = 0;
+  const actions = [];
+  let body = { agent: state.prefs.agent, autonomy: +state.prefs.autonomy, messages, summary: state.summary.text || undefined, memoryConsent: state.prefs.memoryConsent, clientId: CLIENT_ID, appState: appState(), model: state.prefs.model || undefined };
+  let path = "/agent/run";
+  for (;;) {
+    let suspend = null;
+    try {
+      await sseRequest(path, body, {
+        run: (d) => { runId = d.id; line(`exécution ${d.id.slice(0, 8)} · ${d.agent} · autonomie ${d.autonomy} · mémoire ${d.memory}`); },
+        resume: (d) => line(`reprise · ${d.usage.steps} étapes, ${d.usage.toolCalls} outils`),
+        summary: (d) => { line(TRACE_LABEL.summary(d), d.text ? "ok" : "bad"); if (d.text) { state.summary = { text: d.text, count: all - messages.length + d.replaced }; store(SUMMARY_KEY, state.summary); } },
+        model: (d) => { state.metrics.lastRoute = { ...d.model, modality: "text", toolCalling: true }; state.metrics.dropped = d.dropped; if (d.usage) { state.metrics.tokensIn += d.usage.input || 0; state.metrics.tokensOut += d.usage.output || 0; } renderHud(); },
+        answer: (d) => { answer = d.text; },
+        done: (d) => { usage = d.usage; },
+        error: (d) => { failed = d; },
+        suspend: (d) => { suspend = d; },
+        ...Object.fromEntries(["step", "plan", "delegate", "delegate_result", "tool_call", "observation", "thought", "yield"].map((e) => [e, (d) => { if (e === "tool_call" && d.side === "client") return; line(TRACE_LABEL[e](d), e === "plan" ? "plan" : e === "observation" ? (d.ok ? "ok" : "bad") : (d.denied || d.invalid ? "bad" : "")); logTask({ kind: "agent." + e, ok: !(d.denied || d.invalid || d.ok === false), detail: TRACE_LABEL[e](d).slice(0, 60) }); }]))
+      });
+    } catch { failed = { error: navigator.onLine ? "network" : "offline" }; }
+    if (!suspend || failed) break;
+    if (++continuations > 12) { failed = { error: "client_continuation_limit" }; break; }
+    if (suspend.kind === "client_tools") {
+      const results = {};
+      for (const c of suspend.calls) {
+        const r = await executeTool(c.name, c.args);
+        results[c.id] = { ok: r.ok, label: r.label, ...(r.data ? { data: r.data } : {}) };
+        actions.push(r); addAction(view.acts, r); line(`${c.name} (application) ${r.ok ? "✓" : "×"} ${r.label}`, r.ok ? "ok" : "bad");
+        logTask({ kind: "tool." + c.name, ok: r.ok, detail: r.label });
+      }
+      body = { state: suspend.state, results }; path = "/agent/continue";
+    } else if (suspend.kind === "confirm") {
+      const c = suspend.calls[0];
+      const approved = await askConfirm(view.el, `${c.name} ${JSON.stringify(c.args)}`);
+      line(`confirmation ${c.name} : ${approved ? "autorisée" : "refusée"}`, approved ? "ok" : "bad");
+      logTask({ kind: "agent.confirm", ok: approved, detail: c.name });
+      body = { state: suspend.state, approvals: { [c.id]: approved } }; path = "/agent/continue";
+    } else { body = { state: suspend.state }; path = "/agent/continue"; }
+  }
+  const ms = Math.round(performance.now() - t0);
+  if (failed && !answer) {
+    state.metrics.errors++;
+    const reason = { no_compliant_tool_model: "Aucun modèle conforme capable d'utiliser des outils n'est configuré. Aucun repli vers un modèle standard.", run_secret_missing: "Le serveur n'a pas de secret d'exécution (OMNIA_RUN_SECRET) : impossible de suspendre/reprendre.", loop_detected: "Boucle détectée : exécution arrêtée.", step_limit: "Limite d'étapes atteinte.", token_budget_exhausted: "Budget de tokens épuisé.", too_many_consecutive_errors: "Trop d'erreurs consécutives : exécution arrêtée." }[failed.error] || `Échec (${failed.error})`;
+    view.body.textContent = reason; view.el.classList.add("err");
+    logTask({ kind: "agent.run", ok: false, detail: failed.error, ms });
+  } else {
+    const meta = `${state.prefs.agent} · ${usage ? `${usage.steps} étapes · ${usage.toolCalls} outils · ${usage.tokens} tokens · ` : ""}${ms} ms${runId ? " · " + runId.slice(0, 8) : ""}`;
+    const m = { role: "assistant", text: answer, actions, meta };
+    state.thread.push(m); saveThread();
+    view.body.textContent = answer; view.meta.textContent = meta; view.el.querySelector(".tools").hidden = false;
+    state.metrics.latencies.push(ms);
+    logTask({ kind: "agent.run", ok: true, detail: runId?.slice(0, 8), ms });
+  }
+  state.busy = false; renderHud();
+}
+function askConfirm(container, label) {
+  return new Promise((resolve) => {
+    const box = document.createElement("div"); box.className = "confirm";
+    const t = document.createElement("span"); t.textContent = "Action sensible : " + label;
+    const yes = document.createElement("button"); yes.className = "yes"; yes.textContent = "AUTORISER";
+    const no = document.createElement("button"); no.textContent = "REFUSER";
+    const done = (v) => { box.remove(); resolve(v); };
+    yes.onclick = () => done(true); no.onclick = () => done(false);
+    box.append(t, yes, no); container.append(box);
+    requestAnimationFrame(() => { box.scrollIntoView({ block: "end", behavior: "smooth" }); yes.focus({ preventScroll: true }); });
+  });
+}
+/** Generic SSE POST used by agent runs. */
+async function sseRequest(path, payload, handlers) {
+  const res = await fetch(base() + path, { method: "POST", headers: authHeaders({ "Content-Type": "application/json", Accept: "text/event-stream" }), body: JSON.stringify(payload), cache: "no-store" });
+  if (!res.ok || !res.body) { const data = await res.json().catch(() => ({})); handlers.error?.({ error: data.error || "http_" + res.status }); return; }
+  const reader = res.body.getReader(), dec = new TextDecoder(); let buf = "";
+  for (;;) {
+    const { value, done } = await reader.read(); if (done) break;
+    buf += dec.decode(value, { stream: true }); let i;
+    while ((i = buf.indexOf("\n\n")) >= 0) {
+      const block = buf.slice(0, i); buf = buf.slice(i + 2);
+      const ev = /^event: (.+)$/m.exec(block)?.[1], data = /^data: (.+)$/m.exec(block)?.[1];
+      if (!ev || !data) continue; let d; try { d = JSON.parse(data); } catch { continue; }
+      await handlers[ev]?.(d);
+    }
+  }
+}
+async function loadRuns() {
+  $("runsState").textContent = "…";
+  try {
+    const r = await api("/agent/runs", { timeout: 8000 });
+    if (!r.ok) { $("runsState").textContent = "indisponible (" + (r.data.error || r.status) + ")"; return; }
+    $("runsState").textContent = r.data.persisted ? `${r.data.runs.length} exécution(s)` : "journal serveur non configuré (OMNIA_RUNS)";
+    $("runList").replaceChildren(...r.data.runs.map((x) => { const li = document.createElement("li"); const s = document.createElement("span"); s.textContent = `${x.agent} · ${x.goal || ""}`; const st = document.createElement("small"); st.textContent = x.status; li.append(s, st); li.onclick = () => showRun(x.id); return li; }));
+  } catch { $("runsState").textContent = "injoignable"; }
+}
+async function showRun(id) {
+  const r = await api("/agent/runs/" + id, { timeout: 8000 });
+  if (!r.ok) return;
+  $("runTrace").replaceChildren(...r.data.trace.map((e) => { const li = document.createElement("li"); if (e.ok === false || e.event === "error") li.className = "bad"; const t = document.createElement("time"); t.textContent = new Date(e.t).toLocaleTimeString("fr-FR", { hour12: false }); li.append(t, `${e.event} ${(TRACE_LABEL[e.event]?.(e) || e.error || "").slice(0, 100)}`); return li; }));
+}
+
 // ── Client tools (executed for real on app state) ──
 async function executeTool(name, args) {
   try {
@@ -324,10 +457,10 @@ async function executeTool(name, args) {
       case "open_environment": switchEnv(args.env); return { ok: true, label: "espace " + args.env };
       case "map_search_place": { switchEnv("command"); await mapLoaded; const n = await map.search(args.query); if (!n) return { ok: false, label: "lieu introuvable" }; const r = await map.loadVisible(); return { ok: true, label: "carte : " + n.split(",")[0] + (r.ok ? "" : " (géométrie non chargée)") }; }
       case "map_set_view": switchEnv("command"); await mapLoaded; return (await set3D(args.mode === "3d")) ? { ok: true, label: "vue " + args.mode.toUpperCase() } : { ok: false, label: "3D indisponible" };
-      case "map_select_buildings": { await mapLoaded; const n = map.selectBuildings(args); switchEnv("command"); return { ok: n > 0, label: `${n} bâtiment(s) sélectionné(s)` }; }
+      case "map_select_buildings": { await mapLoaded; const n = map.selectBuildings(args); switchEnv("command"); return { ok: true, label: `${n} bâtiment(s) sélectionné(s)`, data: { selected: n, loadedFeatures: map.features.length } }; }
       case "map_isolate_selection": await mapLoaded; switchEnv("command"); return map.setIsolate(true) === false ? { ok: false, label: "aucune sélection à isoler" } : { ok: true, label: "zone isolée" };
       case "map_invert_selection": await mapLoaded; return map.invert() ? { ok: true, label: "sélection inversée" } : { ok: false, label: "aucune sélection" };
-      case "map_measure_selection": { await mapLoaded; const r = measureText(); return { ok: !!r, label: r || "aucune sélection" }; }
+      case "map_measure_selection": { await mapLoaded; const r = measureText(); return { ok: !!r, label: r || "aucune sélection", data: r ? { selection: map.region.length ? map.measures() : null, buildings: map.buildingStats() } : null }; }
       case "map_clear_selection": await mapLoaded; map.clearSelection(); return { ok: true, label: "sélection effacée" };
       case "task_create": addTask(args.title, args.due); return { ok: true, label: "tâche : " + args.title };
       default: return { ok: false, label: name + " non pris en charge" };
@@ -457,9 +590,37 @@ function renderLab() {
     const st = document.createElement("span"); st.className = "st" + (a.available ? " ok" : ""); st.textContent = a.available ? `prêt · ${a.models.join(", ")}` : "aucun modèle éligible"; li.append(n, st); al.append(li);
   }
   if (!state.agents) { const li = document.createElement("li"); li.className = "muted"; li.textContent = "Catalogue d'agents non chargé."; al.append(li); }
+  renderMediaControls();
   const hasVision = routable("vision").length > 0;
   $("visionRun").disabled = !hasVision || !visionImage || !state.token;
   $("visionState").textContent = !state.token ? "liaison requise" : !hasVision ? "aucun modèle de vision conforme" : "";
+}
+// Media (compliant models via /media/*)
+async function mediaPost(kind, body) { const r = await api("/media/" + kind, { method: "POST", body: JSON.stringify(body), timeout: 120_000 }); logTask({ kind: "media." + kind, ok: r.ok, detail: r.ok ? r.data.model : r.data.error }); return r; }
+function renderMediaControls() {
+  const av = (k) => !!state.media?.[k]?.available && !!state.token;
+  const why = (k) => !state.token ? "liaison requise" : !state.media ? "capacités non chargées" : state.media[k]?.adapter === "not_implemented" ? "adaptateur non implémenté" : "aucun modèle conforme";
+  $("imgRun").disabled = !av("image-generation"); $("imgState").textContent = av("image-generation") ? "" : why("image-generation");
+  $("sttRec").disabled = !av("audio-stt") || !("MediaRecorder" in window); $("sttState").textContent = av("audio-stt") ? "" : why("audio-stt");
+  $("ttsRun").disabled = !av("audio-tts"); $("ttsState").textContent = av("audio-tts") ? "" : why("audio-tts");
+}
+let recorder = null;
+async function toggleStt() {
+  if (recorder) { recorder.stop(); return; }
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    const chunks = []; recorder = new MediaRecorder(stream);
+    recorder.ondataavailable = (e) => chunks.push(e.data);
+    recorder.onstop = async () => {
+      stream.getTracks().forEach((t) => t.stop()); $("sttRec").textContent = "● Dicter (modèle conforme)"; recorder = null;
+      const blob = new Blob(chunks, { type: chunks[0]?.type || "audio/webm" });
+      const url = await new Promise((r) => { const fr = new FileReader(); fr.onload = () => r(fr.result.replace(/;codecs=[^;,]+/, "")); fr.readAsDataURL(blob); });
+      $("sttState").textContent = "transcription…";
+      const r = await mediaPost("audio-stt", { audio: url, language: "fr" });
+      $("sttState").textContent = r.ok ? r.data.model : "échec : " + r.data.error; if (r.ok) $("sttOut").textContent = r.data.text;
+    };
+    recorder.start(); $("sttRec").textContent = "■ Arrêter";
+  } catch (e) { $("sttState").textContent = "micro indisponible : " + e.message; recorder = null; }
 }
 let visionImage = null;
 async function runVision() {
@@ -485,6 +646,7 @@ function switchTab(name) {
   document.querySelectorAll(".tabs button").forEach((b) => b.classList.toggle("on", b.dataset.tab === name));
   document.querySelectorAll(".tab").forEach((t) => (t.hidden = t.dataset.tab !== name));
   if (name === "system") renderSystem();
+  if (name === "runs" && state.token) loadRuns();
 }
 
 // ── Map (2D lazy-loaded; 3D loaded on demand) ──
@@ -493,6 +655,12 @@ const mapLoaded = new Promise((r) => (resolveMap = r));
 async function mapReady() {
   const { GeoMap } = await import("./map.js");
   map = new GeoMap($("mapCanvas"), { onChange: updateMapUI, onLog: logTask });
+  try {
+    const { idbGet } = await import("./store.js");
+    const sess = await idbGet("map.session");
+    if (sess && map.restoreSession(sess)) logTask({ kind: "map.session", ok: true, detail: `restaurée · ${sess.features.length} géométries · ${sess.edits.length} modification(s)` });
+  } catch (e) { logTask({ kind: "map.session", ok: false, detail: e.message }); }
+  persistSig = signature() + "|" + map.view.cx.toFixed(0) + map.view.cy.toFixed(0);
   updateMapUI(); refreshSaved(); resolveMap();
 }
 async function set3D(on) {
@@ -546,7 +714,20 @@ function updateMapUI() {
     if (document.activeElement !== $("bHeight")) $("bHeight").value = Math.round(h);
     $("bToggle").textContent = map.selectedIds.has(f.id) ? "Désélectionner" : "Sélectionner";
   }
+  schedulePersist();
   if (map3d && !$("map3d").hidden) { const sig = signature(); if (sig !== geomSig) { geomSig = sig; map3d.build(); } else map3d.draw(); }
+}
+// Debounced persistence of the map session to IndexedDB.
+let persistSig = "", persistTimer = 0;
+function schedulePersist() {
+  if (!map) return;
+  const sig = signature() + "|" + map.view.cx.toFixed(0) + map.view.cy.toFixed(0) + map.view.res.toFixed(2);
+  if (sig === persistSig) return;
+  clearTimeout(persistTimer);
+  persistTimer = setTimeout(async () => {
+    persistSig = sig;
+    try { const { idbSet } = await import("./store.js"); await idbSet("map.session", map.sessionSnapshot()); state.lastPersist = Date.now(); } catch (e) { logTask({ kind: "map.session", ok: false, detail: "sauvegarde : " + e.message }); }
+  }, 1200);
 }
 function download(name, blob) { const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 4000); }
 function refreshSaved() { const names = Object.keys(map.savedSelections()); $("restoreSel").replaceChildren(new Option("Restaurer…", ""), ...names.map((n) => new Option(n, n))); }
@@ -579,6 +760,13 @@ addEventListener("offline", renderHud);
 $("taskForm").addEventListener("submit", (e) => { e.preventDefault(); const v = $("taskInput").value.trim(); if (!v) return; addTask(v, $("taskDue").value); $("taskInput").value = ""; $("taskDue").value = ""; });
 $("visionFile").addEventListener("change", async (e) => { const f = e.target.files[0]; if (!f) return; try { visionImage = await readImage(f); $("visionPreview").src = visionImage; $("visionPreview").hidden = false; $("visionHint").hidden = true; } catch (err) { $("visionState").textContent = err.message; } renderLab(); });
 $("visionRun").addEventListener("click", runVision);
+$("imgRun").addEventListener("click", async () => { const p = $("imgPrompt").value.trim(); if (!p) return; $("imgRun").disabled = true; $("imgState").textContent = "génération…"; const r = await mediaPost("image-generation", { prompt: p, size: $("imgSize").value }); renderMediaControls(); $("imgState").textContent = r.ok ? `${r.data.model} · ${r.data.latencyMs} ms` : "échec : " + r.data.error; if (r.ok) $("imgOut").prepend(...r.data.images.map((src) => { const im = document.createElement("img"); im.src = src; im.alt = p; return im; })); });
+$("sttRec").addEventListener("click", toggleStt);
+$("ttsRun").addEventListener("click", async () => { const t = $("ttsText").value.trim(); if (!t) return; $("ttsState").textContent = "synthèse…"; const r = await mediaPost("audio-tts", { text: t }); $("ttsState").textContent = r.ok ? r.data.model : "échec : " + r.data.error; if (r.ok) new Audio(r.data.audio).play().catch(() => {}); });
+$("agentSelect").value = state.prefs.agent; $("autonomySelect").value = String(state.prefs.autonomy);
+$("agentSelect").addEventListener("change", (e) => { state.prefs.agent = e.target.value; savePrefs(); logTask({ kind: "agent.select", ok: true, detail: e.target.value }); });
+$("autonomySelect").addEventListener("change", (e) => { state.prefs.autonomy = +e.target.value; savePrefs(); logTask({ kind: "autonomy", ok: true, detail: e.target.value }); });
+$("runsRefresh").addEventListener("click", loadRuns);
 
 document.querySelectorAll("[data-tool]").forEach((b) => b.addEventListener("click", () => map?.setTool(b.dataset.tool)));
 document.querySelectorAll("[data-op]").forEach((b) => b.addEventListener("click", () => map?.setOp(b.dataset.op)));
@@ -591,6 +779,8 @@ $("pitchUp").onclick = () => map3d.setPitch(8); $("pitchDown").onclick = () => m
 $("rotL").onclick = () => map3d.rotate(-15); $("rotR").onclick = () => map3d.rotate(15);
 $("reliefBtn").onclick = async () => { map3d.relief = !map3d.relief; $("reliefBtn").classList.toggle("on", map3d.relief); if (map3d.relief && !map3d.terrain) await map3d.loadTerrain(); else map3d.build(); };
 $("loadBtn").onclick = () => map.loadVisible();
+$("glbBtn").onclick = () => { const bytes = map3d?.exportGLB(); if (!bytes) return logTask({ kind: "export", ok: false, detail: "GLB : aucune géométrie 3D" }); download("omnia-scene.glb", new Blob([bytes], { type: "model/gltf-binary" })); logTask({ kind: "export", ok: true, detail: `GLB · ${map3d.objects.length} objets · ${(bytes.length / 1024).toFixed(0)} Ko` }); };
+$("forgetSession").onclick = async () => { try { const { idbDel } = await import("./store.js"); await idbDel("map.session"); persistSig = "forgotten"; logTask({ kind: "map.session", ok: true, detail: "session locale effacée" }); } catch (e) { logTask({ kind: "map.session", ok: false, detail: e.message }); } };
 $("placeForm").addEventListener("submit", async (e) => { e.preventDefault(); const q = $("placeInput").value.trim(); if (!q) return; try { const n = await map.search(q); logTask({ kind: "map.search", ok: !!n, detail: n || "introuvable" }); if (n) await map.loadVisible(); if (map3d) { map3d.terrain = null; if (!$("map3d").hidden) { map3d.build(); map3d.loadTerrain(); } } } catch (err) { logTask({ kind: "map.search", ok: false, detail: err.message }); } });
 $("expGeo").onclick = () => { download("omnia-selection.geojson", new Blob([map.exportGeoJSON()], { type: "application/geo+json" })); logTask({ kind: "export", ok: true, detail: "GeoJSON" }); };
 $("expSvg").onclick = () => { map.setIsolate(true); download("omnia-selection.svg", new Blob([map.exportSVG()], { type: "image/svg+xml" })); logTask({ kind: "export", ok: true, detail: "SVG" }); };

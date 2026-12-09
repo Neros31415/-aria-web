@@ -2,6 +2,7 @@
 // Monochrome extruded architecture, terrain relief wireframe, selection-aware
 // isolation (clipped footprints are extruded), GPU picking of individual buildings.
 import * as G from "./geo.js";
+import { writeGLB } from "./glb.js";
 
 const TERRARIUM = (z, x, y) => `https://s3.amazonaws.com/elevation-tiles-prod/terrarium/${z}/${x}/${y}.png`;
 
@@ -97,8 +98,9 @@ export class Map3D {
     const source = m.isolate && m.clipped ? m.clipped : m.features.filter((f) => !m.hidden.has(f.id));
     const isolating = m.isolate && m.clipped;
     let skipped = 0;
-    let selFlag = 0;
-    const pushV = (arr, x, y, z, nx, ny, nz, id) => arr.push(x, y, z, nx, ny, nz, id[0], id[1], id[2], selFlag);
+    let selFlag = 0, cur = null;
+    this.objects = [];
+    const pushV = (arr, x, y, z, nx, ny, nz, id) => { arr.push(x, y, z, nx, ny, nz, id[0], id[1], id[2], selFlag); if (cur) { cur.positions.push(x, y, z); cur.normals.push(nx, ny, nz); } };
     for (const f of source) {
       const rings = f.poly || (f.type === "polygon" ? [f.coords] : null);
       if (!rings) { // lines: draw on ground
@@ -121,6 +123,8 @@ export class Map3D {
       const top = base + h;
       const tris = triangulate(outer);
       if (!tris.length) { skipped++; continue; }
+      cur = { name: f.name || "building-" + f.id, extras: { osm_way: f.id, height_m: +h.toFixed(2), height_source: f.heightOverride != null ? "modifiée" : f.heightSource, clipped: !!f.poly }, positions: [], normals: [] };
+      this.objects.push(cur);
       for (const t of tris) for (const i of t) pushV(tri, outer[i][0], outer[i][1], top, 0, 0, 1, id);
       for (const r of rings) {
         const pts = r.map(([x, y]) => L(x, y));
@@ -135,13 +139,14 @@ export class Map3D {
         }
       }
     }
+    cur = null;
     // terrain wireframe
     if (this.terrain && this.relief) {
       const { grid, n, size, cx, cy } = this.terrain;
       const step = size / (n - 1);
       const P = (i, j) => { const x = (cx - ox) * k + (i - (n - 1) / 2) * step, y = (cy - oy) * k + (j - (n - 1) / 2) * step; return [x, y, (grid[j * n + i] - this.terrain.ref) * this.exaggeration]; };
-      for (let j = 0; j < n; j += 2) for (let i = 0; i < n - 1; i++) { const a = P(i, j), b = P(i + 1, j); lines.push(...a, 0.09, ...b, 0.09); }
-      for (let i = 0; i < n; i += 2) for (let j = 0; j < n - 1; j++) { const a = P(i, j), b = P(i, j + 1); lines.push(...a, 0.09, ...b, 0.09); }
+      for (let j = 0; j < n; j += 3) for (let i = 0; i < n - 1; i++) { const a = P(i, j), b = P(i + 1, j); lines.push(...a, 0.09, ...b, 0.09); }
+      for (let i = 0; i < n; i += 3) for (let j = 0; j < n - 1; j++) { const a = P(i, j), b = P(i, j + 1); lines.push(...a, 0.09, ...b, 0.09); }
     }
     const gl = this.gl;
     const upload = (data) => { const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(data), gl.STATIC_DRAW); return b; };
@@ -164,38 +169,56 @@ export class Map3D {
     return (e - t.ref) * this.exaggeration;
   }
 
-  /** Load real elevation (Terrarium-encoded DEM tiles) around the view center. */
-  async loadTerrain(z = 14) {
+  /** Export the current scene (buildings, isolated cut-out included) as GLB. */
+  exportGLB() {
+    if (!this.objects?.length) return null;
+    const [lon, lat] = G.unproject(this.origin);
+    return writeGLB(this.objects, { extras: { origin_lonlat: [+lon.toFixed(6), +lat.toFixed(6)], units: "m", source: "© OpenStreetMap contributors", terrain: this.terrain ? "terrarium" : "none" } });
+  }
+
+  /** Load real elevation: a 3×3 block of Terrarium DEM tiles stitched around the view center. */
+  async loadTerrain(z = 14, radius = 1) {
     const [lon, lat] = G.unproject([this.map.view.cx, this.map.view.cy]);
     const nt = 2 ** z;
-    const xt = Math.floor(((lon + 180) / 360) * nt);
-    const yt = Math.floor(((1 - Math.log(Math.tan((lat * Math.PI) / 180) + 1 / Math.cos((lat * Math.PI) / 180)) / Math.PI) / 2) * nt);
+    const cx = Math.floor(((lon + 180) / 360) * nt);
+    const cy = Math.floor(((1 - Math.log(Math.tan((lat * Math.PI) / 180) + 1 / Math.cos((lat * Math.PI) / 180)) / Math.PI) / 2) * nt);
+    const span = 2 * radius + 1, T = 256;
     const t0 = performance.now();
-    try {
-      const img = await new Promise((res, rej) => { const im = new Image(); im.crossOrigin = "anonymous"; im.onload = () => res(im); im.onerror = () => rej(new Error("tuile d'élévation indisponible")); im.src = TERRARIUM(z, xt, yt); });
-      const c = document.createElement("canvas"); c.width = img.width; c.height = img.height;
-      const g = c.getContext("2d"); g.drawImage(img, 0, 0);
-      const px = g.getImageData(0, 0, img.width, img.height).data;
-      const n = 65, grid = new Float32Array(n * n);
-      for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) {
-        const sx = Math.min(img.width - 1, Math.round((i / (n - 1)) * (img.width - 1)));
-        const sy = Math.min(img.height - 1, Math.round(((n - 1 - j) / (n - 1)) * (img.height - 1)));
-        const o = (sy * img.width + sx) * 4;
-        grid[j * n + i] = px[o] * 256 + px[o + 1] + px[o + 2] / 256 - 32768;
-      }
-      // tile bounds in mercator
-      const tileM = (2 * Math.PI * 6378137) / nt;
-      const x0 = -Math.PI * 6378137 + xt * tileM, y1 = Math.PI * 6378137 - yt * tileM;
-      const k = this.scale();
-      this.terrain = { grid, n, size: tileM * k, cx: x0 + tileM / 2, cy: y1 - tileM / 2, ref: 0, min: Math.min(...grid), max: Math.max(...grid) };
-      this.terrain.ref = grid[Math.floor(n / 2) * n + Math.floor(n / 2)];
-      this.log({ kind: "map.terrain", ok: true, detail: `relief ${Math.round(this.terrain.min)}–${Math.round(this.terrain.max)} m`, ms: Math.round(performance.now() - t0) });
-      this.build();
-      return true;
-    } catch (e) {
-      this.log({ kind: "map.terrain", ok: false, detail: e.message });
-      return false;
+    const canvas = document.createElement("canvas"); canvas.width = canvas.height = span * T;
+    const g = canvas.getContext("2d", { willReadFrequently: true });
+    const load = (x, y) => new Promise((res) => { const im = new Image(); im.crossOrigin = "anonymous"; im.onload = () => res(im); im.onerror = () => res(null); im.src = TERRARIUM(z, x, y); });
+    const tiles = [];
+    for (let j = -radius; j <= radius; j++) for (let i = -radius; i <= radius; i++) tiles.push(load(cx + i, cy + j).then((im) => ({ i, j, im })));
+    const got = await Promise.all(tiles);
+    const loaded = got.filter((t) => t.im).length;
+    if (!loaded) { this.log({ kind: "map.terrain", ok: false, detail: "tuiles d'élévation indisponibles" }); return false; }
+    const center = got.find((t) => t.i === 0 && t.j === 0)?.im;
+    for (const t of got) g.drawImage(t.im || center || got.find((x) => x.im).im, (t.i + radius) * T, (t.j + radius) * T, T, T);
+    const px = g.getImageData(0, 0, span * T, span * T).data;
+    const n = 97, grid = new Float32Array(n * n), W = span * T;
+    for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) {
+      const sx = Math.min(W - 1, Math.round((i / (n - 1)) * (W - 1))), sy = Math.min(W - 1, Math.round(((n - 1 - j) / (n - 1)) * (W - 1)));
+      const o = (sy * W + sx) * 4;
+      grid[j * n + i] = px[o] * 256 + px[o + 1] + px[o + 2] / 256 - 32768;
     }
+    const tileM = (2 * Math.PI * 6378137) / nt;
+    const x0 = -Math.PI * 6378137 + (cx - radius) * tileM, y1 = Math.PI * 6378137 - (cy - radius) * tileM;
+    const k = this.scale();
+    let mn = Infinity, mx = -Infinity; for (const v of grid) { if (v < mn) mn = v; if (v > mx) mx = v; }
+    this.terrain = { grid, n, size: span * tileM * k, cx: x0 + (span * tileM) / 2, cy: y1 - (span * tileM) / 2, ref: 0, min: mn, max: mx, tiles: loaded, of: span * span };
+    this.terrain.ref = this.sampleRaw(this.map.view.cx, this.map.view.cy);
+    this.log({ kind: "map.terrain", ok: loaded === span * span, detail: `relief ${Math.round(mn)}–${Math.round(mx)} m · ${loaded}/${span * span} tuiles`, ms: Math.round(performance.now() - t0) });
+    this.build();
+    return true;
+  }
+  /** Raw elevation (m) at a mercator point, bilinear. */
+  sampleRaw(mx, my) {
+    const t = this.terrain, k = this.scale();
+    const step = t.size / (t.n - 1);
+    const gx = ((mx - t.cx) * k) / step + (t.n - 1) / 2, gy = ((my - t.cy) * k) / step + (t.n - 1) / 2;
+    const i = Math.max(0, Math.min(t.n - 2, Math.floor(gx))), j = Math.max(0, Math.min(t.n - 2, Math.floor(gy)));
+    const fx = Math.max(0, Math.min(1, gx - i)), fy = Math.max(0, Math.min(1, gy - j)), q = (a, b) => t.grid[b * t.n + a];
+    return q(i, j) * (1 - fx) * (1 - fy) + q(i + 1, j) * fx * (1 - fy) + q(i, j + 1) * (1 - fx) * fy + q(i + 1, j + 1) * fx * fy;
   }
 
   // ── camera ──
