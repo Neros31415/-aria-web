@@ -216,7 +216,9 @@ test("11 · no standard-model fallback, even when the compliant model fails", as
 test("12 · strict provider identity: mismatches, missing identity and variants are rejected", () => {
   const m = unlid({ acceptedIdentities: ["deepseek-v4.1-flash-1017-abliterated"] });
   assert.equal(identityMatches(MODEL_ID, m), null);
-  assert.equal(identityMatches("unlid/" + MODEL_ID.toUpperCase(), m), null);
+  assert.equal(identityMatches("unlid/" + MODEL_ID.toUpperCase(), m), null, "the configured provider namespace is accepted");
+  assert.equal(identityMatches("untrusted/" + MODEL_ID, m), "model_identity_mismatch", "arbitrary namespaces are rejected");
+  assert.equal(identityMatches("proxy/" + MODEL_ID, m), "model_identity_mismatch", "unconfigured provider prefixes are rejected");
   assert.equal(identityMatches("deepseek-v4.1-flash-1017-abliterated", m), null, "explicit alias");
   assert.equal(identityMatches("deepseek-v4.1-flash-uncensored", m), "model_identity_mismatch");
   assert.equal(identityMatches(MODEL_ID + ":thinking", m), "model_identity_mismatch");
