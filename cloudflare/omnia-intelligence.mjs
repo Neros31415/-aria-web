@@ -2,6 +2,7 @@
 // Provider-independent: every call goes to an OpenAI-compatible endpoint chosen
 // from the compliant registry. No non-compliant fallback exists in this module.
 import { candidates, loadRegistry } from "./omnia-model-registry.mjs";
+import { buildBody, costOf, identityMatches, normalizeUsage, requestModel } from "./omnia-provider.mjs";
 
 // ── Content & context ─────────────────────────────────────────────────────────
 export const MAX_IMAGES = 2;
@@ -166,25 +167,24 @@ export function streamTurn(env, { messages, mode, requested, maxTokens, temperat
       let firstByte = false;
       try {
         for (let round = 0; round < 3; round++) {
-          const ctrl = new AbortController();
-          const timer = setTimeout(() => ctrl.abort(), timeoutMs);
-          const headers = { "Content-Type": "application/json" };
-          if (model.apiKeySecret) headers.Authorization = "Bearer " + env[model.apiKeySecret];
-          const res = await fetchImpl(model.endpoint.replace(/\/+$/, "") + "/chat/completions", {
-            method: "POST", headers, signal: ctrl.signal,
-            body: JSON.stringify({ model: model.modelId, messages: convo, stream: true, stream_options: { include_usage: true }, max_tokens: maxTokens, temperature, ...(useTools ? { tools: toolDefs(), tool_choice: "auto" } : {}) })
-          });
-          if (!res.ok || !res.body) {
-            clearTimeout(timer);
-            attempts.push({ id: model.id, status: res.status });
+          // Transport (auth, retries before first byte, timeouts, error classes) is shared with non-streaming calls.
+          const req = await requestModel(env, model, buildBody(model, { messages: convo, tools: useTools ? toolDefs() : null, maxTokens, temperature, stream: true }), { fetchImpl });
+          attempts.push(...req.attempts);
+          if (!req.ok || !req.response.body) {
             if (firstByte) throw new Error("mid_stream_failure");
-            throw Object.assign(new Error("provider_status"), { retry: res.status >= 500 || res.status === 429, status: res.status });
+            throw Object.assign(new Error("provider_status"), { retry: req.error?.skipModel !== false, status: req.error?.code });
           }
+          const res = req.response;
+          const timer = setTimeout(() => req.abort(), Number.isFinite(model.timeoutMs) ? model.timeoutMs : timeoutMs);
           if (round === 0) await send("route", { model: { id: model.id, name: model.name || model.id, provider: model.provider || null, classification: model.classification, toolCalling: useTools, modality: route.modality }, reasons: route.reasons, dropped: fitted.dropped, contextTokens: fitted.tokens });
           const calls = [];
-          let text = "", finish = null, usage = null;
+          let text = "", finish = null, usage = null, identityChecked = round > 0;
           for await (const chunk of readProviderStream(res.body)) {
-            if (chunk.model && round === 0 && !firstByte && !sameModelLoose(chunk.model, model.modelId)) throw Object.assign(new Error("model_identity_mismatch"), { retry: true });
+            if (round === 0 && !firstByte && !identityChecked) {
+              const bad = identityMatches(chunk.model, model);
+              if (bad) throw Object.assign(new Error(bad), { retry: true });
+              identityChecked = true;
+            }
             if (chunk.content) { firstByte = true; text += chunk.content; await send("delta", { text: chunk.content }); }
             if (chunk.toolCalls) {
               firstByte = true;
@@ -203,7 +203,8 @@ export function streamTurn(env, { messages, mode, requested, maxTokens, temperat
           const valid = calls.filter(Boolean);
           if (!valid.length) {
             attempts.push({ id: model.id, status: 200 });
-            await send("done", { finish, usage: usage ? { input: usage.prompt_tokens, output: usage.completion_tokens } : null, latencyMs: Date.now() - started, attempts });
+            const u = normalizeUsage(usage);
+            await send("done", { finish, usage: u ? { input: u.input, output: u.output, cached: u.cached, reasoning: u.reasoning, costUsd: costOf(u, model.pricing) } : null, latencyMs: Date.now() - started, attempts });
             return writer.close();
           }
           // Tool calls
@@ -226,13 +227,15 @@ export function streamTurn(env, { messages, mode, requested, maxTokens, temperat
           }
           if (!needsAnotherRound || round === 2) {
             attempts.push({ id: model.id, status: 200 });
-            await send("done", { finish: "tool_calls", usage: usage ? { input: usage.prompt_tokens, output: usage.completion_tokens } : null, latencyMs: Date.now() - started, attempts });
+            const u = normalizeUsage(usage);
+            await send("done", { finish: "tool_calls", usage: u ? { input: u.input, output: u.output, cached: u.cached, reasoning: u.reasoning, costUsd: costOf(u, model.pricing) } : null, latencyMs: Date.now() - started, attempts });
             return writer.close();
           }
         }
       } catch (err) {
         if (firstByte) { await send("error", { error: "stream_interrupted", attempts }); return writer.close(); }
-        if (!attempts.some((a) => a.id === model.id)) attempts.push({ id: model.id, status: err.message === "model_identity_mismatch" ? "model_identity_mismatch" : err.name === "AbortError" ? "timeout" : "unreachable" });
+        if (/^model_identity/.test(err.message)) attempts.push({ id: model.id, status: err.message });
+        else if (!attempts.some((a) => a.id === model.id)) attempts.push({ id: model.id, status: err.name === "AbortError" ? "timeout" : "unreachable" });
         if (err.retry === false) { await send("error", { error: "provider_error", status: err.status, attempts }); return writer.close(); }
         continue; // next compliant candidate only
       }

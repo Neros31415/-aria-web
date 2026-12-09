@@ -8,7 +8,8 @@ const base = {
   verification: { status: "verified", verifiedAt: "2026-12-09" },
   endpoint: "https://provider.test/v1",
   apiKeySecret: "OMNIA_PROVIDER_KEY_A",
-  modalities: ["text"]
+  modalities: ["text"],
+  retryBaseMs: 1
 };
 const envWith = (models, defaults = {}) => ({
   OMNIA_PROVIDER_KEY_A: "k-a",
@@ -81,14 +82,15 @@ test("falls back only to another compliant model on 5xx, never to a standard one
   });
   assert.equal(result.ok, true);
   assert.equal(result.model.id, "b");
-  assert.deepEqual(calls, [["ma", "Bearer k-a"], ["mb", "Bearer k-b"]]);
+  // 503 is retried on the same model (2 retries), then the next COMPLIANT model is used.
+  assert.deepEqual(calls, [["ma", "Bearer k-a"], ["ma", "Bearer k-a"], ["ma", "Bearer k-a"], ["mb", "Bearer k-b"]]);
 });
 
 test("a provider answering with a different model identity is rejected", async () => {
   const env = envWith([{ ...base, id: "a", modelId: "huihui-ai/Qwen3-8B-abliterated" }]);
   const result = await chatThroughRegistry(env, { messages: [], fetchImpl: async () => ok("x", "gpt-4o") });
   assert.equal(result.ok, false);
-  assert.equal(result.attempts[0].status, "model_identity_mismatch");
+  assert.ok(result.attempts.some((a) => a.status === "model_identity_mismatch"));
 });
 
 test("no compliant model yields an explicit unavailable state", async () => {

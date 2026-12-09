@@ -8,12 +8,14 @@
 // Every action is appended to a trace (streamed and persisted when a KV store exists).
 import { candidates } from "./omnia-model-registry.mjs";
 import { TOOLS, estimateTokens, fitContext, contextBudget } from "./omnia-intelligence.mjs";
+import { completeAcross } from "./omnia-provider.mjs";
 
 // ── Limits ────────────────────────────────────────────────────────────────────
 export const LIMITS = Object.freeze({
   maxSteps: 14,            // model calls per run (all agents, all continuations)
   maxToolCalls: 30,        // executed tool calls per run
   maxTokens: 80_000,       // provider-reported tokens (estimated when not reported)
+  maxCostUsd: 0.25,        // per run; override with env OMNIA_RUN_MAX_COST_USD (≤ 5)
   maxDepth: 2,             // delegation depth
   maxRepeat: 3,            // identical tool call (name+args) allowed this many times
   maxConsecutiveErrors: 4, // tool/permission errors in a row
@@ -24,6 +26,8 @@ export const LIMITS = Object.freeze({
 
 // ── Permission levels ─────────────────────────────────────────────────────────
 // 1 read · 2 create/modify reversible app state · 3 execute/delegate · 4 external · 5 sensitive (confirmation per call)
+export const maxCost = (env) => { const v = Number(env?.OMNIA_RUN_MAX_COST_USD); return Number.isFinite(v) && v > 0 ? Math.min(v, 5) : LIMITS.maxCostUsd; };
+
 export const LEVELS = { 1: "lecture", 2: "création", 3: "exécution", 4: "externe", 5: "sensible" };
 
 const fn = (name, description, properties = {}, required = []) => ({ type: "function", function: { name, description, parameters: { type: "object", additionalProperties: false, properties, required } } });
@@ -153,36 +157,24 @@ export function searchMemories(items, query, k = 5) {
 }
 
 // ── Model calls (compliant, tool-capable when tools are passed) ───────────────
-export async function callModel(env, { messages, tools, requested, maxTokens = 900, temperature = 0.3, fetchImpl = fetch, timeoutMs = 20_000 }) {
+// Transport, retries, identity and cost live in omnia-provider.mjs.
+export async function callModel(env, { messages, tools, requested, maxTokens = 1200, temperature = 0.3, fetchImpl = fetch }) {
   let list = candidates(env, { modality: "text", requested });
   if (tools?.length) list = list.filter((m) => m.toolCalling === true);
   if (!list.length) return { ok: false, error: tools?.length ? "no_compliant_tool_model" : "no_compliant_model", attempts: [] };
-  const attempts = [];
-  for (const model of list.slice(0, 3)) {
-    const ctrl = new AbortController(); const timer = setTimeout(() => ctrl.abort(), timeoutMs);
-    const fitted = fitContext(messages, contextBudget(model));
-    try {
-      const headers = { "Content-Type": "application/json" };
-      if (model.apiKeySecret) headers.Authorization = "Bearer " + env[model.apiKeySecret];
-      const res = await fetchImpl(model.endpoint.replace(/\/+$/, "") + "/chat/completions", {
-        method: "POST", headers, signal: ctrl.signal,
-        body: JSON.stringify({ model: model.modelId, messages: fitted.messages, max_tokens: maxTokens, temperature, stream: false, ...(tools?.length ? { tools, tool_choice: "auto" } : {}) })
-      });
-      const data = await res.json().catch(() => null);
-      if (!res.ok) { attempts.push({ id: model.id, status: res.status }); if (res.status >= 500 || res.status === 429) continue; return { ok: false, error: "provider_error", status: res.status, attempts }; }
-      const reported = typeof data?.model === "string" ? data.model.toLowerCase() : null;
-      const wanted = model.modelId.toLowerCase().replace(/^.*\//, "").replace(/[:@].*$/, "");
-      if (reported && !reported.includes(wanted)) { attempts.push({ id: model.id, status: "model_identity_mismatch" }); continue; }
-      const message = data?.choices?.[0]?.message;
-      if (!message) { attempts.push({ id: model.id, status: "empty_response" }); continue; }
-      attempts.push({ id: model.id, status: 200 });
-      const usage = { input: data.usage?.prompt_tokens ?? fitted.tokens, output: data.usage?.completion_tokens ?? estimateTokens(message.content || "") };
-      return { ok: true, message, usage, model: { id: model.id, name: model.name || model.id }, dropped: fitted.dropped, attempts };
-    } catch (e) {
-      attempts.push({ id: model.id, status: e.name === "AbortError" ? "timeout" : "unreachable" });
-    } finally { clearTimeout(timer); }
-  }
-  return { ok: false, error: "compliant_models_unavailable", attempts };
+  let dropped = 0, promptTokens = 0;
+  const r = await completeAcross(env, list, {
+    messages: (model) => { const f = fitContext(messages, contextBudget(model)); dropped = f.dropped; promptTokens = f.tokens; return f.messages; },
+    tools, maxTokens, temperature
+  }, { fetchImpl });
+  if (!r.ok) return { ok: false, error: r.error, detail: r.lastError || r.message || null, attempts: r.attempts };
+  const p = r.parsed;
+  const usage = p.usage
+    ? { input: p.usage.input, output: p.usage.output, cached: p.usage.cached, reasoning: p.usage.reasoning, costUsd: p.costUsd }
+    : { input: promptTokens, output: estimateTokens(p.content || ""), cached: 0, reasoning: 0, costUsd: null, estimated: true };
+  const message = { role: "assistant", content: p.content, tool_calls: p.toolCalls.map((c) => ({ id: c.id, type: "function", function: { name: c.name, arguments: c.arguments } })) };
+  if (p.reasoning && r.model.replayReasoning === true) message.reasoning_content = p.reasoning;
+  return { ok: true, message, reasoningChars: p.reasoning ? p.reasoning.length : 0, finishReason: p.finishReason, usage, model: { id: r.model.id, name: r.model.name || r.model.id, provider: r.model.provider || null }, traceId: r.traceId || null, dropped, attempts: r.attempts };
 }
 
 // ── Conversation summarization ────────────────────────────────────────────────
@@ -229,7 +221,7 @@ export function newRun({ owner, agent, autonomy, messages, summary, appState, go
   return {
     v: 1, id: crypto.randomUUID(), owner, createdAt: Date.now(), expiresAt: Date.now() + LIMITS.stateTtlMs,
     rootAgent: agent, goal: String(goal || "").slice(0, 300), autonomy, plan: [],
-    usage: { steps: 0, toolCalls: 0, tokens: 0 }, repeats: {}, consecutiveErrors: 0,
+    usage: { steps: 0, toolCalls: 0, tokens: 0, costUsd: 0 }, repeats: {}, consecutiveErrors: 0,
     frames: [{ agent, depth: 0, messages: [{ role: "system", content: system }, ...messages], queue: [], parentCallId: null }]
   };
 }
@@ -258,6 +250,7 @@ export async function drive(run, ctx) {
     if (run.usage.steps > LIMITS.maxSteps) return fail("step_limit", { max: LIMITS.maxSteps });
     if (run.usage.toolCalls > LIMITS.maxToolCalls) return fail("tool_call_limit", { max: LIMITS.maxToolCalls });
     if (run.usage.tokens > LIMITS.maxTokens) return fail("token_budget_exhausted", { max: LIMITS.maxTokens });
+    if ((run.usage.costUsd || 0) > maxCost(ctx.env)) return fail("cost_budget_exhausted", { maxUsd: maxCost(ctx.env), spentUsd: run.usage.costUsd });
     if (run.consecutiveErrors >= LIMITS.maxConsecutiveErrors) return fail("too_many_consecutive_errors");
     const frame = top();
 
@@ -320,12 +313,13 @@ export async function drive(run, ctx) {
     if (run.usage.steps > LIMITS.maxSteps) return fail("step_limit", { max: LIMITS.maxSteps });
     await emit("step", { agent: frame.agent, depth: frame.depth, n: run.usage.steps });
     const r = await callModel(ctx.env, { messages: frame.messages, tools, fetchImpl: ctx.fetchImpl, requested: ctx.requested });
-    if (!r.ok) return fail(r.error, { attempts: r.attempts });
+    if (!r.ok) return fail(r.error, { cause: r.detail, attempts: r.attempts });
     run.usage.tokens += (r.usage.input || 0) + (r.usage.output || 0);
-    await emit("model", { agent: frame.agent, model: r.model, usage: r.usage, dropped: r.dropped });
+    run.usage.costUsd = +((run.usage.costUsd || 0) + (r.usage.costUsd || 0)).toFixed(6);
+    await emit("model", { agent: frame.agent, model: r.model, usage: r.usage, dropped: r.dropped, finish: r.finishReason, reasoningChars: r.reasoningChars, traceId: r.traceId, attempts: r.attempts.length });
     const calls = (r.message.tool_calls || []).filter((c) => c?.function?.name).map((c, i) => ({ id: String(c.id || `call_${run.usage.steps}_${i}`).slice(0, 64), name: c.function.name, args: c.function.arguments || "{}" }));
     if (calls.length) {
-      frame.messages.push({ role: "assistant", content: r.message.content || null, tool_calls: calls.map((c) => ({ id: c.id, type: "function", function: { name: c.name, arguments: c.args } })) });
+      frame.messages.push({ role: "assistant", content: r.message.content || null, tool_calls: calls.map((c) => ({ id: c.id, type: "function", function: { name: c.name, arguments: c.args } })), ...(r.message.reasoning_content ? { reasoning_content: r.message.reasoning_content } : {}) });
       if (r.message.content) await emit("thought", { agent: frame.agent, text: String(r.message.content).slice(0, 600) });
       frame.queue.push(...calls.slice(0, 8));
       continue;

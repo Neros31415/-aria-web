@@ -1,3 +1,5 @@
+import { completeAcross, describeProvider } from "./omnia-provider.mjs";
+
 // OMNIA — central model registry and compliance router.
 //
 // Every model call in the platform goes through this module. A model is only
@@ -68,6 +70,8 @@ export function complianceIssues(model, env, modality = "text") {
     else if (!env?.[model.apiKeySecret]) issues.push("api_key_secret_missing");
   }
   if (!Array.isArray(model.modalities) || !model.modalities.includes(modality)) issues.push("modality_unsupported");
+  if (model.timeoutMs !== undefined && !(Number.isFinite(model.timeoutMs) && model.timeoutMs >= 1000 && model.timeoutMs <= 180_000)) issues.push("timeout_invalid");
+  if (model.pricing !== undefined && model.pricing !== null && !(Number.isFinite(model.pricing.inputUsdPerM) && Number.isFinite(model.pricing.outputUsdPerM) && model.pricing.inputUsdPerM >= 0 && model.pricing.outputUsdPerM >= 0)) issues.push("pricing_invalid");
   return issues;
 }
 
@@ -96,6 +100,7 @@ export function describeRegistry(env) {
         pricing: m.pricing ?? null,
         verification: { status: m.verification?.status || "unverified", verifiedAt: m.verification?.verifiedAt || null },
         enabled: m.enabled !== false,
+        transport: describeProvider(m),
         routable: issues.length === 0,
         issues
       };
@@ -116,56 +121,21 @@ export function candidates(env, { modality = "text", requested } = {}) {
  * Falls back ONLY to other compliant candidates, and only on transport/5xx/429 errors.
  * Returns { ok, text, model, attempts } or { ok:false, error, attempts }.
  */
-export async function chatThroughRegistry(env, { messages, requested, maxTokens = 900, temperature = 0.7, timeoutMs = 30_000, fetchImpl = fetch }) {
+export async function chatThroughRegistry(env, { messages, requested, maxTokens = 900, temperature = 0.7, fetchImpl = fetch }) {
   const list = candidates(env, { modality: "text", requested });
   if (!list.length) return { ok: false, error: "no_compliant_model", attempts: [] };
-  const attempts = [];
-  for (const model of list.slice(0, 3)) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
-    const started = Date.now();
-    try {
-      const headers = { "Content-Type": "application/json" };
-      if (model.apiKeySecret) headers.Authorization = "Bearer " + env[model.apiKeySecret];
-      const url = model.endpoint.replace(/\/+$/, "") + "/chat/completions";
-      const response = await fetchImpl(url, {
-        method: "POST",
-        headers,
-        signal: controller.signal,
-        body: JSON.stringify({ model: model.modelId, messages, max_tokens: maxTokens, temperature, stream: false })
-      });
-      const data = await response.json().catch(() => null);
-      const latencyMs = Date.now() - started;
-      if (!response.ok) {
-        attempts.push({ id: model.id, status: response.status, latencyMs });
-        if (response.status >= 500 || response.status === 429) continue;
-        return { ok: false, error: "provider_error", status: response.status, attempts };
-      }
-      // Identity check: if the provider reports which model answered, it must be the one we asked for.
-      if (data?.model && typeof data.model === "string" && !sameModel(data.model, model.modelId)) {
-        attempts.push({ id: model.id, status: "model_identity_mismatch", latencyMs });
-        continue;
-      }
-      const text = data?.choices?.[0]?.message?.content;
-      if (typeof text !== "string" || !text.trim()) {
-        attempts.push({ id: model.id, status: "empty_response", latencyMs });
-        continue;
-      }
-      attempts.push({ id: model.id, status: 200, latencyMs });
-      return {
-        ok: true,
-        text,
-        model: { id: model.id, name: model.name || model.id, modelId: model.modelId, provider: model.provider || null, classification: model.classification },
-        usage: { input: data?.usage?.prompt_tokens ?? null, output: data?.usage?.completion_tokens ?? null },
-        attempts
-      };
-    } catch {
-      attempts.push({ id: model.id, status: "unreachable", latencyMs: Date.now() - started });
-    } finally {
-      clearTimeout(timer);
-    }
-  }
-  return { ok: false, error: "compliant_models_unavailable", attempts };
+  const r = await completeAcross(env, list, { messages, maxTokens, temperature }, { fetchImpl });
+  if (!r.ok) return { ok: false, error: r.error, status: undefined, cause: r.lastError || r.message || null, attempts: r.attempts };
+  const text = r.parsed.content;
+  if (typeof text !== "string" || !text.trim()) return { ok: false, error: "compliant_models_unavailable", cause: "empty_response", attempts: r.attempts };
+  const m = r.model;
+  return {
+    ok: true, text,
+    model: { id: m.id, name: m.name || m.id, modelId: m.modelId, provider: m.provider || null, classification: m.classification },
+    usage: r.parsed.usage ? { input: r.parsed.usage.input, output: r.parsed.usage.output, cached: r.parsed.usage.cached, costUsd: r.parsed.costUsd } : { input: null, output: null },
+    traceId: r.traceId || null,
+    attempts: r.attempts
+  };
 }
 
 function sameModel(reported, requested) {

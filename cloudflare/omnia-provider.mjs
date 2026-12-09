@@ -1,0 +1,173 @@
+// OMNIA provider adapter — one hardened transport for every OpenAI-compatible
+// chat endpoint declared in the compliant registry (first target: Unlid).
+//
+// Responsibilities: server-side auth, idempotent retries with backoff, timeouts,
+// error classification, strict model-identity checks, native tool_calls and
+// reasoning parsing, usage + cost accounting. It never chooses a model: callers
+// pass registry candidates, which are compliant by construction.
+
+export const PROVIDER_DEFAULTS = Object.freeze({
+  timeoutMs: 60_000,        // per HTTP attempt (reasoning models can take > 25 s)
+  retries: 2,               // extra attempts on retryable failures (same model)
+  retryBaseMs: 600,         // exponential backoff base
+  maxRetryAfterMs: 15_000   // longest 429 retry-after we are willing to wait
+});
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const cfg = (model, key) => (Number.isFinite(model?.[key]) ? model[key] : PROVIDER_DEFAULTS[key]);
+
+/** Strict identity: exact id (case-insensitive, optional "provider/" prefix) or an explicitly accepted alias. */
+export function identityMatches(reported, model) {
+  if (typeof reported !== "string" || !reported) return model.requireIdentity === true ? "model_identity_missing" : null;
+  const norm = (s) => s.trim().toLowerCase().replace(/^[a-z0-9_.-]+\//, "");
+  const accepted = [model.modelId, ...(Array.isArray(model.acceptedIdentities) ? model.acceptedIdentities : [])].map(norm);
+  return accepted.includes(norm(reported)) ? null : "model_identity_mismatch";
+}
+
+/** Map an HTTP failure to an OMNIA error code and a retry/skip decision. */
+export function classifyError(status, body, headers) {
+  const code = String(body?.error?.code || body?.error?.type || body?.code || body?.error || "").toLowerCase();
+  const msg = typeof body?.error?.message === "string" ? body.error.message.slice(0, 200) : typeof body?.message === "string" ? body.message.slice(0, 200) : "";
+  const retryAfter = Number(headers?.get?.("retry-after"));
+  if (status === 401 || status === 403 || code.includes("upstream_auth")) return { code: status === 401 ? "invalid_api_key" : code.includes("upstream_auth") ? "upstream_auth_error" : "forbidden", retryable: false, skipModel: true, message: msg };
+  if (status === 402 || code.includes("upstream_billing")) return { code: status === 402 ? "insufficient_balance" : "upstream_billing_error", retryable: false, skipModel: true, message: msg };
+  if (status === 400 && code.includes("context_length")) return { code: "context_length_exceeded", retryable: false, skipModel: false, message: msg };
+  if (status === 404) return { code: "model_not_found", retryable: false, skipModel: true, message: msg };
+  if (status === 429) {
+    if (code.includes("budget")) return { code: code.includes("account") ? "account_budget_exceeded" : "key_budget_exceeded", retryable: false, skipModel: true, message: msg };
+    return { code: "rate_limited", retryable: true, skipModel: true, retryAfterMs: Number.isFinite(retryAfter) ? retryAfter * 1000 : null, message: msg };
+  }
+  if (status === 503 && code.includes("paused")) return { code: "model_paused", retryable: false, skipModel: true, message: msg };
+  if (status >= 500) return { code: "upstream_error_" + status, retryable: true, skipModel: true, message: msg };
+  return { code: "provider_rejected_" + status, retryable: false, skipModel: false, message: msg };
+}
+
+/** Normalize usage from OpenAI-compatible bodies (incl. cached and reasoning token details). */
+export function normalizeUsage(u) {
+  if (!u || typeof u !== "object") return null;
+  return {
+    input: Number(u.prompt_tokens) || 0,
+    output: Number(u.completion_tokens) || 0,
+    cached: Number(u.prompt_tokens_details?.cached_tokens ?? u.cached_tokens) || 0,
+    reasoning: Number(u.completion_tokens_details?.reasoning_tokens ?? u.reasoning_tokens) || 0,
+    reportedCostUsd: Number.isFinite(Number(u.cost)) ? Number(u.cost) : Number.isFinite(Number(u.cost_usd)) ? Number(u.cost_usd) : null
+  };
+}
+
+/** Cost in USD: provider-reported when present, else registry pricing (per 1M tokens; cached input discounted). */
+export function costOf(usage, pricing) {
+  if (!usage) return null;
+  if (usage.reportedCostUsd != null) return +usage.reportedCostUsd.toFixed(6);
+  if (!pricing || !Number.isFinite(pricing.inputUsdPerM) || !Number.isFinite(pricing.outputUsdPerM)) return null;
+  const cachedRate = Number.isFinite(pricing.cachedInputUsdPerM) ? pricing.cachedInputUsdPerM : pricing.inputUsdPerM;
+  const fresh = Math.max(0, usage.input - usage.cached);
+  return +((fresh * pricing.inputUsdPerM + usage.cached * cachedRate + usage.output * pricing.outputUsdPerM) / 1e6).toFixed(6);
+}
+
+/** Parse a non-streaming chat completion. */
+export function parseCompletion(data, model) {
+  const choice = data?.choices?.[0];
+  const msg = choice?.message;
+  if (!msg) return { ok: false, code: "empty_response" };
+  const identity = identityMatches(data.model, model);
+  if (identity) return { ok: false, code: identity, reported: typeof data.model === "string" ? data.model.slice(0, 120) : null };
+  const toolCalls = (Array.isArray(msg.tool_calls) ? msg.tool_calls : [])
+    .filter((c) => c && (c.type === undefined || c.type === "function") && typeof c.function?.name === "string")
+    .map((c, i) => ({ id: String(c.id || "call_" + i).slice(0, 64), name: c.function.name.slice(0, 64), arguments: typeof c.function.arguments === "string" ? c.function.arguments : JSON.stringify(c.function.arguments ?? {}) }));
+  const reasoning = typeof msg.reasoning_content === "string" ? msg.reasoning_content : typeof msg.reasoning === "string" ? msg.reasoning : null;
+  const usage = normalizeUsage(data.usage);
+  return { ok: true, content: typeof msg.content === "string" ? msg.content : null, toolCalls, reasoning, finishReason: choice.finish_reason || null, usage, costUsd: costOf(usage, model.pricing), reportedModel: data.model || null };
+}
+
+/** Build the provider request body (model-specific options are opt-in via registry fields). */
+export function buildBody(model, { messages, tools, maxTokens, temperature, stream }) {
+  const body = { model: model.modelId, messages: typeof messages === "function" ? messages(model) : messages, max_tokens: Math.min(maxTokens || 900, Number.isFinite(model.maxOutputTokens) ? model.maxOutputTokens : Infinity), temperature, stream: !!stream };
+  if (stream) body.stream_options = { include_usage: true };
+  if (tools?.length && model.toolCalling === true) { body.tools = tools; body.tool_choice = "auto"; }
+  if (model.reasoning && typeof model.reasoning === "object") {
+    const r = {};
+    if (typeof model.reasoning.enabled === "boolean") r.enabled = model.reasoning.enabled;
+    if (["low", "medium", "high"].includes(model.reasoning.effort)) r.effort = model.reasoning.effort;
+    if (typeof model.reasoning.exclude === "boolean") r.exclude = model.reasoning.exclude;
+    if (Object.keys(r).length) body.reasoning = r;
+  }
+  return body;
+}
+
+/**
+ * POST {endpoint}/chat/completions for ONE model, with retries on retryable failures.
+ * Returns { ok:true, response, attempts } (streaming: raw Response) or { ok:false, error, skipModel, attempts }.
+ */
+export async function requestModel(env, model, body, { fetchImpl = fetch, onAttempt } = {}) {
+  const key = model.apiKeySecret ? env?.[model.apiKeySecret] : null;
+  if (model.apiKeySecret && !key) return { ok: false, error: { code: "api_key_secret_missing", retryable: false, skipModel: true }, attempts: [] };
+  const idempotencyKey = crypto.randomUUID();
+  const attempts = [];
+  const maxAttempts = 1 + Math.max(0, Math.min(4, cfg(model, "retries")));
+  for (let n = 0; n < maxAttempts; n++) {
+    const ctrl = new AbortController();
+    const timeoutMs = cfg(model, "timeoutMs");
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    const started = Date.now();
+    let failure;
+    try {
+      const headers = { "Content-Type": "application/json", "Idempotency-Key": idempotencyKey, "User-Agent": "OMNIA-brain/4" };
+      if (key) headers.Authorization = "Bearer " + key;
+      const res = await fetchImpl(model.endpoint.replace(/\/+$/, "") + "/chat/completions", { method: "POST", headers, body: JSON.stringify(body), signal: ctrl.signal });
+      const traceId = res.headers?.get?.("x-unlid-trace-id") || res.headers?.get?.("x-request-id") || null;
+      if (res.ok) {
+        const attempt = { id: model.id, n: n + 1, status: res.status, latencyMs: Date.now() - started, traceId };
+        attempts.push(attempt); onAttempt?.(attempt);
+        if (body.stream) { clearTimeout(timer); return { ok: true, response: res, attempts, abort: () => ctrl.abort(), traceId }; }
+        const data = await res.json().catch(() => null);
+        clearTimeout(timer);
+        if (!data) return { ok: false, error: { code: "invalid_json", retryable: false, skipModel: true }, attempts };
+        return { ok: true, data, attempts, traceId };
+      }
+      const errBody = await res.json().catch(() => null);
+      failure = classifyError(res.status, errBody, res.headers);
+      attempts.push({ id: model.id, n: n + 1, status: res.status, code: failure.code, latencyMs: Date.now() - started, traceId });
+    } catch (e) {
+      failure = e.name === "AbortError" ? { code: "timeout", retryable: true, skipModel: true } : { code: "unreachable", retryable: true, skipModel: true };
+      attempts.push({ id: model.id, n: n + 1, status: failure.code, code: failure.code, latencyMs: Date.now() - started });
+    } finally { clearTimeout(timer); }
+    onAttempt?.(attempts.at(-1));
+    if (!failure.retryable || n === maxAttempts - 1) return { ok: false, error: failure, skipModel: failure.skipModel, attempts };
+    let wait = cfg(model, "retryBaseMs") * 2 ** n * (0.8 + Math.random() * 0.4);
+    if (failure.code === "rate_limited") {
+      if (failure.retryAfterMs != null && failure.retryAfterMs > PROVIDER_DEFAULTS.maxRetryAfterMs) return { ok: false, error: failure, skipModel: true, attempts };
+      if (failure.retryAfterMs != null) wait = failure.retryAfterMs;
+    }
+    await sleep(wait);
+  }
+  return { ok: false, error: { code: "exhausted", retryable: false, skipModel: true }, attempts };
+}
+
+/**
+ * Non-streaming completion across an ordered list of COMPLIANT candidates.
+ * Moves to the next candidate only when the failure is model-specific (skipModel).
+ */
+export async function completeAcross(env, models, request, { fetchImpl = fetch } = {}) {
+  const attempts = [];
+  let lastError = null;
+  for (const model of models.slice(0, 3)) {
+    const body = buildBody(model, { ...request, stream: false });
+    const r = await requestModel(env, model, body, { fetchImpl });
+    attempts.push(...r.attempts);
+    if (!r.ok) { lastError = r.error; if (r.error.skipModel === false) return { ok: false, error: r.error.code, message: r.error.message, attempts }; continue; }
+    const parsed = parseCompletion(r.data, model);
+    if (!parsed.ok) { attempts.push({ id: model.id, status: parsed.code, reported: parsed.reported }); lastError = { code: parsed.code }; continue; }
+    return { ok: true, model, parsed, attempts, traceId: r.traceId };
+  }
+  return { ok: false, error: models.length ? "compliant_models_unavailable" : "no_compliant_model", lastError: lastError?.code || null, attempts };
+}
+
+/** Public, secret-free provider descriptor for /models. */
+export function describeProvider(model) {
+  return {
+    timeoutMs: cfg(model, "timeoutMs"), retries: cfg(model, "retries"),
+    maxOutputTokens: Number.isFinite(model.maxOutputTokens) ? model.maxOutputTokens : null,
+    requireIdentity: model.requireIdentity === true, acceptedIdentities: Array.isArray(model.acceptedIdentities) ? model.acceptedIdentities.slice(0, 5) : [],
+    reasoning: model.reasoning && typeof model.reasoning === "object" ? { effort: model.reasoning.effort ?? null, exclude: model.reasoning.exclude ?? null } : null
+  };
+}

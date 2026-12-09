@@ -55,7 +55,7 @@ test("loop: plan → act → observe → answer, with results fed back to the mo
   assert.match(toolMsgs[1].content, /"result":84/);
   assert.deepEqual(run.plan, [{ title: "Calculer", status: "doing" }]);
   assert.deepEqual(events.map((x) => x.e).filter((e) => e !== "model"), ["step", "tool_call", "plan", "observation", "tool_call", "observation", "step", "answer", "done"]);
-  assert.deepEqual(run.usage, { steps: 2, toolCalls: 2, tokens: 240 });
+  assert.deepEqual(run.usage, { steps: 2, toolCalls: 2, tokens: 240, costUsd: 0 });
   assert.ok(p.calls[0].tools.every((t) => ["plan_update", "task_create", "calculate", "memory_search", "memory_save"].includes(t.function.name)));
 });
 
