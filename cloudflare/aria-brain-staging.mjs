@@ -148,6 +148,8 @@ async function authenticateRequest(req, env) {
   return { ok: true, mode: "legacy", ownerId: null };
 }
 
+import { candidates, chatThroughRegistry, describeRegistry, parseTurn } from "./omnia-model-registry.mjs";
+
 export default {
   async fetch(req, env) {
     const origin = req.headers.get("Origin") || "";
@@ -191,20 +193,22 @@ export default {
       return json({
         status: "ok",
         service: "aria-api",
-        configured: Boolean(env.OPENAI_API_KEY && authConfigured && authorizationConfigured && (!individualMode || memoryStorageConfigured)),
+        configured: Boolean(candidates(env).length > 0 && authConfigured && authorizationConfigured && (!individualMode || memoryStorageConfigured)),
         authenticationMode: authMode,
         authorizationStore: Boolean(env.ARIA_AUTHZ_DB),
-        provider: "openai",
-        model: "gpt-6-astra",
+        provider: "omnia_registry",
+        model: candidates(env)[0]?.id || null,
+        modelPolicy: "compliant_registry_only",
         persistentMemory: memoryAvailable,
         memoryStorageConfigured,
         memoryStatus
       });
     }
-    if (url.pathname !== "/chat" && url.pathname !== "/memory") return json({ error: "not_found" }, 404);
+    if (url.pathname !== "/chat" && url.pathname !== "/memory" && url.pathname !== "/models") return json({ error: "not_found" }, 404);
     if (url.pathname === "/chat" && req.method !== "POST") return json({ error: "method_not_allowed" }, 405);
     if (url.pathname === "/memory" && !["GET", "PUT", "DELETE"].includes(req.method)) return json({ error: "method_not_allowed" }, 405);
-    if (!env.OPENAI_API_KEY) return json({ error: "service_not_configured" }, 503);
+    if (url.pathname === "/models" && req.method !== "GET") return json({ error: "method_not_allowed" }, 405);
+    if (url.pathname === "/chat" && candidates(env).length === 0) return json({ error: "no_compliant_model" }, 503);
     const auth = await authenticateRequest(req, env);
     if (!auth.ok) return json({ error: auth.error }, auth.status);
     const individualAuth = auth.mode === "individual";
@@ -216,6 +220,8 @@ export default {
 
     const validClientId = (value) =>
       typeof value === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
+
+    if (url.pathname === "/models") return json(describeRegistry(env));
 
     if (url.pathname === "/memory") {
       if (individualAuth && !canonicalAccountIdentity) {
@@ -395,52 +401,31 @@ export default {
         memoryContext = "La mémoire persistante est temporairement indisponible. Ne prétends pas avoir récupéré de souvenirs.";
       }
     }
-    const providerController = new AbortController();
-    const providerTimeout = setTimeout(() => providerController.abort(), 30_000);
-    try {
-      const response = await fetch("https://api.openai.com/v1/responses", {
-        method: "POST",
-        headers: { "Authorization": "Bearer " + env.OPENAI_API_KEY, "Content-Type": "application/json" },
-        signal: providerController.signal,
-        body: JSON.stringify({
-          model: "gpt-6-astra",
-          instructions: profile + "\n\n" + preferenceInstructions + "\n\nSouvenirs persistants (uniquement si la mémoire est activée) :\n" + memoryContext + "\n\nRésultat de la mémorisation demandée dans ce message : " + (memoryWriteStatus || "Aucune opération de mémorisation demandée.") + "\n\nContexte transmis par l’application :\n" + incomingSystem + "\n\nAnalyse l’intention réelle de l’utilisateur, pas seulement des mots-clés. Choisis action=none par défaut. Ouvre une visualisation uniquement si l’utilisateur demande clairement de voir, ouvrir ou explorer visuellement quelque chose; une question qui mentionne un objet ne suffit pas. Les scènes disponibles sont : globe filaire local; carte OpenStreetMap avec itinéraires OSRM; graphique TradingView; catalogue de médias NASA. Le modèle moteur 3D, les simulations physiques scientifiques et la cartographie 3D/God’s Eye View restent à développer. Ne prétends jamais avoir ouvert une scène, utilisé un outil ou enregistré une donnée si ce n’est pas confirmé. Réponds avec l’objet JSON imposé par le schéma.",
-          input: conversation.map((m) => ({ role: m.role, content: m.content })),
-          text: { format: { type: "json_schema", name: "aria_turn", strict: true, schema: {
-            type: "object", additionalProperties: false,
-            properties: {
-              reply: { type: "string" },
-              action: { type: "string", enum: ["none", "open_visualization", "close_visualization", "open_memory", "close_widgets"] },
-              scene: { type: "string", enum: ["none", "globe", "map", "finance", "engine", "scientific_model", "other"] }
-            }, required: ["reply", "action", "scene"]
-          } } },
-          reasoning: { effort: "low" },
-          max_output_tokens: 900,
-          store: false
-        })
-      });
-      // Keep the deadline active while consuming the response body, not just until headers arrive.
-      const data = await response.json();
-      if (!response.ok) return json({ error: "provider_error", status: response.status }, 502);
-      const outputText = data.output?.filter((item) => item.type === "message")
-        .flatMap((item) => item.content || [])
-        .filter((part) => part.type === "output_text")
-        .map((part) => part.text).join("\n").trim();
-      if (!outputText) return json({ error: "empty_response" }, 502);
-      let turn;
-      try { turn = JSON.parse(outputText); } catch { return json({ error: "invalid_provider_output" }, 502); }
-      const allowedActions = new Set(["none", "open_visualization", "close_visualization", "open_memory", "close_widgets"]);
-      const allowedScenes = new Set(["none", "globe", "map", "finance", "engine", "scientific_model", "other"]);
-      if (!turn || typeof turn.reply !== "string" || !turn.reply.trim() || !allowedActions.has(turn.action) || !allowedScenes.has(turn.scene)) {
-        return json({ error: "invalid_provider_output" }, 502);
-      }
-      const action = turn.action;
-      const scene = action === "open_visualization" ? turn.scene : "none";
-      return json({ reply: turn.reply.trim(), action, scene, model: data.model || "gpt-6-astra" });
-    } catch {
-      return json({ error: "provider_unavailable" }, 502);
-    } finally {
-      clearTimeout(providerTimeout);
+    const instructions = profile + "\n\n" + preferenceInstructions + "\n\nSouvenirs persistants (uniquement si la mémoire est activée) :\n" + memoryContext + "\n\nRésultat de la mémorisation demandée dans ce message : " + (memoryWriteStatus || "Aucune opération de mémorisation demandée.") + "\n\nContexte transmis par l’application :\n" + incomingSystem + "\n\nAnalyse l’intention réelle de l’utilisateur, pas seulement des mots-clés. Choisis action=none par défaut. Ouvre une visualisation uniquement si l’utilisateur demande clairement de voir, ouvrir ou explorer visuellement quelque chose. Scènes disponibles : map (carte géométrique OMNIA avec sélection et découpe), globe, finance. Ne prétends jamais avoir ouvert une scène, utilisé un outil ou enregistré une donnée si ce n’est pas confirmé.\n\nFormat de sortie obligatoire : un unique objet JSON {\"reply\": string, \"action\": \"none\"|\"open_visualization\"|\"close_visualization\"|\"open_memory\"|\"close_widgets\", \"scene\": \"none\"|\"globe\"|\"map\"|\"finance\"|\"engine\"|\"scientific_model\"|\"other\"}, sans texte autour.";
+    const requestedModel = typeof body.model === "string" && body.model.length <= 64 ? body.model : undefined;
+    // Intelligence modes are orchestration profiles (not separate chatbots).
+    const modeProfiles = {
+      fast: { maxTokens: 400, temperature: 0.5 },
+      thinking: { maxTokens: 1400, temperature: 0.3 },
+      creative: { maxTokens: 1400, temperature: 0.95 },
+      engineering: { maxTokens: 1800, temperature: 0.2 }
+    };
+    const mode = Object.hasOwn(modeProfiles, body.mode) ? body.mode : "fast";
+    const result = await chatThroughRegistry(env, {
+      ...modeProfiles[mode],
+      requested: requestedModel,
+      messages: [{ role: "system", content: instructions }, ...conversation.map((m) => ({ role: m.role, content: m.content }))]
+    });
+    if (!result.ok) {
+      const status = result.error === "no_compliant_model" ? 503 : 502;
+      return json({ error: result.error, attempts: result.attempts.map((a) => ({ id: a.id, status: a.status })) }, status);
     }
+    const allowedActions = new Set(["none", "open_visualization", "close_visualization", "open_memory", "close_widgets"]);
+    const allowedScenes = new Set(["none", "globe", "map", "finance", "engine", "scientific_model", "other"]);
+    const turn = parseTurn(result.text, allowedActions, allowedScenes);
+    if (!turn) return json({ error: "invalid_provider_output" }, 502);
+    const action = turn.action;
+    const scene = action === "open_visualization" ? turn.scene : "none";
+    return json({ reply: turn.reply, action, scene, mode, model: result.model.id, modelInfo: result.model, usage: result.usage, latencyMs: result.attempts.at(-1)?.latencyMs ?? null });
   }
 };

@@ -3,6 +3,15 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import worker from "../cloudflare/aria-brain-staging.mjs";
 
+const providerEnv = {
+  OMNIA_PROVIDER_KEY_TEST: "test-key",
+  OMNIA_MODEL_REGISTRY: JSON.stringify({ models: [{
+    id: "test-model", modelId: "test-model", classification: "abliterated",
+    verification: { status: "verified", verifiedAt: "2026-12-09" },
+    endpoint: "https://provider.test/v1", apiKeySecret: "OMNIA_PROVIDER_KEY_TEST", modalities: ["text"]
+  }] })
+};
+
 const html = await readFile(new URL("../index.html", import.meta.url), "utf8");
 const app = await readFile(new URL("../app.js", import.meta.url), "utf8");
 const css = await readFile(new URL("../voice.css", import.meta.url), "utf8");
@@ -30,12 +39,12 @@ const request = (messages, overrides = {}) => new Request(endpoint + "/chat", {
 const legacyEnv = (memory = { async get() { return []; }, async put() {}, async delete() {} }) => ({
   ARIA_AUTH_MODE: "legacy",
   ARIA_ACCESS_TOKEN: "test-token",
-  OPENAI_API_KEY: "test-key",
+  ...providerEnv,
   ARIA_MEMORY: memory
 });
 const providerResponse = (turn) => new Response(JSON.stringify({
   model: "test-model",
-  output: [{ type: "message", content: [{ type: "output_text", text: JSON.stringify(turn) }] }]
+  choices: [{ message: { role: "assistant", content: JSON.stringify(turn) } }]
 }), { status: 200, headers: { "Content-Type": "application/json" } });
 
 test("secure backend readiness reports auth, D1 authorization and persistent-memory bindings", async () => {
@@ -44,7 +53,7 @@ test("secure backend readiness reports auth, D1 authorization and persistent-mem
     ARIA_USERS: { async get() { return null; } },
     ARIA_AUTHZ_DB: {},
     ARIA_MEMORY: { async get() { return []; } },
-    OPENAI_API_KEY: "test-key"
+    ...providerEnv
   };
   const response = await worker.fetch(new Request(endpoint + "/health"), env);
   assert.equal(response.status, 200);
@@ -97,7 +106,8 @@ test("scene responses are structured and only allow known actions and scenes", a
   try {
     const response = await worker.fetch(request([{ role: "user", content: "Ouvre la finance." }]), legacyEnv());
     assert.equal(response.status, 200);
-    assert.deepEqual(await response.json(), {
+    const { reply, action, scene, model } = await response.json();
+    assert.deepEqual({ reply, action, scene, model }, {
       reply: "J’ouvre le graphique.",
       action: "open_visualization",
       scene: "finance",
@@ -134,7 +144,7 @@ test("memory consent disabled prevents persistent-memory reads and writes in cha
   };
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async (_url, options) => {
-    const instructions = JSON.parse(options.body).instructions;
+    const instructions = JSON.parse(options.body).messages[0].content;
     assert.match(instructions, /Mémoire personnelle désactivée/);
     assert.doesNotMatch(instructions, /secret memory/);
     return providerResponse({ reply: "Je ne l’enregistre pas.", action: "none", scene: "none" });

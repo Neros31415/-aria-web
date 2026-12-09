@@ -1,0 +1,25 @@
+name: OMNIA checks
+
+on:
+  pull_request:
+  push:
+    branches: ["omnia/**"]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Syntax
+        run: |
+          for f in omnia/omnia.js omnia/map.js omnia/geo.js omnia/sw.js cloudflare/*.mjs; do node --check "$f"; done
+      - name: Manifest
+        run: node -e 'const m=JSON.parse(require("fs").readFileSync("omnia/manifest.webmanifest","utf8")); if (m.display!=="standalone"||!m.icons.length) process.exit(1)'
+      - name: Tests
+        run: node --test tests/*.test.mjs

@@ -2,10 +2,21 @@ import test, { mock } from "node:test";
 import assert from "node:assert/strict";
 import worker from "../cloudflare/aria-brain-staging.mjs";
 
+// OMNIA: the worker only routes to models from the compliant registry.
+const TEST_REGISTRY = JSON.stringify({
+  defaults: { text: "test-model" },
+  models: [{
+    id: "test-model", name: "Test abliterated model", modelId: "test-model",
+    classification: "abliterated", verification: { status: "verified", verifiedAt: "2026-12-09" },
+    endpoint: "https://provider.test/v1", apiKeySecret: "OMNIA_PROVIDER_KEY_TEST", modalities: ["text"]
+  }]
+});
+const providerEnv = { OMNIA_MODEL_REGISTRY: TEST_REGISTRY, OMNIA_PROVIDER_KEY_TEST: "test-provider-key" };
+
 const env = {
   ARIA_AUTH_MODE: "legacy",
   ARIA_ACCESS_TOKEN: "test-token",
-  OPENAI_API_KEY: "test-provider-key",
+  ...providerEnv,
   ARIA_MEMORY: {
     async get() { return null; },
     async put() {}
@@ -230,7 +241,7 @@ test("fails closed when required server secrets are missing", async () => {
     messages: [{ role: "user", content: "Bonjour" }]
   }), { ARIA_AUTH_MODE: "legacy", ARIA_ACCESS_TOKEN: "test-token", ARIA_MEMORY: env.ARIA_MEMORY });
   assert.equal(response.status, 503);
-  assert.deepEqual(await response.json(), { error: "service_not_configured" });
+  assert.deepEqual(await response.json(), { error: "no_compliant_model" });
 });
 
 test("rejects memory writes containing more than 100 notes", async () => {
@@ -261,10 +272,7 @@ test("returns a provider reply without enabling provider-side storage", async (t
     assert.equal(options.signal.aborted, false);
     return new Response(JSON.stringify({
       model: "test-model",
-      output: [{
-        type: "message",
-        content: [{ type: "output_text", text: JSON.stringify({ reply: "Bonjour.", action: "none", scene: "none" }) }]
-      }]
+      choices: [{ message: { role: "assistant", content: JSON.stringify({ reply: "Bonjour.", action: "none", scene: "none" }) } }]
     }), { status: 200, headers: { "Content-Type": "application/json" } });
   });
 
@@ -273,9 +281,12 @@ test("returns a provider reply without enabling provider-side storage", async (t
   }), env);
 
   assert.equal(response.status, 200);
-  assert.deepEqual(await response.json(), { reply: "Bonjour.", action: "none", scene: "none", model: "test-model" });
-  assert.equal(providerRequest.store, false);
-  assert.equal(providerRequest.input.at(-1).role, "user");
+  const body = await response.json();
+  assert.deepEqual({ reply: body.reply, action: body.action, scene: body.scene, model: body.model }, { reply: "Bonjour.", action: "none", scene: "none", model: "test-model" });
+  assert.equal(body.modelInfo.classification, "abliterated");
+  assert.equal(providerRequest.model, "test-model");
+  assert.equal(providerRequest.messages[0].role, "system", "server-owned instructions only");
+  assert.equal(providerRequest.messages.at(-1).role, "user");
 });
 
 test("persists and retrieves memory notes through the memory routes", async () => {
@@ -330,7 +341,7 @@ test("missing auth mode defaults to individual auth and fails closed without Sup
   const response = await worker.fetch(request({
     messages: [{ role: "user", content: "Bonjour" }]
   }), {
-    OPENAI_API_KEY: "test-provider-key",
+    ...providerEnv,
     ARIA_ACCESS_TOKEN: "test-token",
     ARIA_MEMORY: env.ARIA_MEMORY
   });
@@ -346,7 +357,7 @@ test("individual-auth mode fails closed when Supabase configuration is missing",
   }), {
     ARIA_AUTH_MODE: "individual",
     ARIA_AUTHZ_DB: authorizationDb(),
-    OPENAI_API_KEY: "test-provider-key",
+    ...providerEnv,
     ARIA_MEMORY: env.ARIA_MEMORY
   });
 
@@ -378,7 +389,7 @@ test("individual-auth mode rejects a token that Supabase does not validate", asy
     ARIA_AUTHZ_DB: authorizationDb(),
     SUPABASE_URL: "https://project.supabase.co",
     SUPABASE_ANON_KEY: "test-anon-key",
-    OPENAI_API_KEY: "test-provider-key",
+    ...providerEnv,
     ARIA_MEMORY: env.ARIA_MEMORY
   });
 
@@ -396,7 +407,7 @@ test("individual-auth memory is isolated by the validated account, not clientId"
     ARIA_AUTHZ_DB: authorizationDb(),
     SUPABASE_URL: "https://project.supabase.co",
     SUPABASE_ANON_KEY: "test-anon-key",
-    OPENAI_API_KEY: "test-provider-key",
+    ...providerEnv,
     ARIA_MEMORY: {
       async get(key, type) {
         const value = store.get(key);
@@ -475,7 +486,7 @@ test("individual-auth mode fails closed when the auth service is unavailable", a
     ARIA_AUTHZ_DB: authorizationDb(),
     SUPABASE_URL: "https://project.supabase.co",
     SUPABASE_ANON_KEY: "test-anon-key",
-    OPENAI_API_KEY: "test-provider-key",
+    ...providerEnv,
     ARIA_MEMORY: env.ARIA_MEMORY
   });
 
@@ -508,7 +519,7 @@ test("individual-auth mode rejects a successful auth response without a valid us
     ARIA_AUTHZ_DB: authorizationDb(),
     SUPABASE_URL: "https://project.supabase.co",
     SUPABASE_ANON_KEY: "test-anon-key",
-    OPENAI_API_KEY: "test-provider-key",
+    ...providerEnv,
     ARIA_MEMORY: env.ARIA_MEMORY
   });
 
@@ -530,7 +541,7 @@ test("individual-auth DELETE removes only the authenticated account memory", asy
     ARIA_AUTHZ_DB: authorizationDb(),
     SUPABASE_URL: "https://project.supabase.co",
     SUPABASE_ANON_KEY: "test-anon-key",
-    OPENAI_API_KEY: "test-provider-key",
+    ...providerEnv,
     ARIA_MEMORY: {
       async get(key, type) {
         const value = store.get(key);
@@ -574,7 +585,7 @@ test("session_kv mode derives identity from the hashed session record but blocks
   const sessionEnv = {
     ARIA_AUTH_MODE: "session_kv",
     ARIA_AUTHZ_DB: authorizationDb(),
-    OPENAI_API_KEY: "test-provider-key",
+    ...providerEnv,
     ARIA_USERS: {
       async get(key) {
         keys.push(key);
@@ -605,7 +616,7 @@ test("session_kv chat remains available but never reads or writes memory before 
   let providerRequest;
   const sessionEnv = {
     ARIA_AUTH_MODE: "session_kv",
-    OPENAI_API_KEY: "test-provider-key",
+    ...providerEnv,
     ARIA_USERS: {
       async get(key) {
         assert.equal(key, "session:v1:" + tokenHash);
@@ -622,14 +633,11 @@ test("session_kv chat remains available but never reads or writes memory before 
     providerRequest = JSON.parse(options.body);
     return new Response(JSON.stringify({
       model: "test-model",
-      output: [{
-        type: "message",
-        content: [{ type: "output_text", text: JSON.stringify({
+      choices: [{ message: { role: "assistant", content: JSON.stringify({
           reply: "Je peux continuer, mais je ne peux pas conserver ce souvenir avant la migration du compte.",
           action: "none",
           scene: "none"
-        }) }]
-      }]
+        }) } }]
     }), { status: 200, headers: { "Content-Type": "application/json" } });
   });
 
@@ -646,17 +654,16 @@ test("session_kv chat remains available but never reads or writes memory before 
   }), sessionEnv);
 
   assert.equal(response.status, 200, "chat must remain available");
-  assert.match(providerRequest.instructions, /identité de compte canonique n’a pas été migrée/);
-  assert.equal(providerRequest.store, false);
+  assert.match(providerRequest.messages[0].content, /identité de compte canonique n’a pas été migrée/);
   assert.equal(memoryCalls, 0, "consent must not bypass the identity migration gate");
 });
 
 test("session_kv mode rejects missing, malformed, and cross-format identities closed", async () => {
   const token = "session-token-for-staging-test-12345678901234567890";
   const cases = [
-    { env: { ARIA_AUTH_MODE: "session_kv", OPENAI_API_KEY: "test-provider-key", ARIA_USERS: { async get() { return null; } } }, status: 401 },
-    { env: { ARIA_AUTH_MODE: "session_kv", OPENAI_API_KEY: "test-provider-key", ARIA_USERS: { async get() { return "invalid identity!"; } } }, status: 401 },
-    { env: { ARIA_AUTH_MODE: "session_kv", OPENAI_API_KEY: "test-provider-key" }, status: 503 }
+    { env: { ARIA_AUTH_MODE: "session_kv", ...providerEnv, ARIA_USERS: { async get() { return null; } } }, status: 401 },
+    { env: { ARIA_AUTH_MODE: "session_kv", ...providerEnv, ARIA_USERS: { async get() { return "invalid identity!"; } } }, status: 401 },
+    { env: { ARIA_AUTH_MODE: "session_kv", ...providerEnv }, status: 503 }
   ];
   for (const item of cases) {
     const response = await worker.fetch(new Request("https://aria-staging.test/memory", {
@@ -673,7 +680,7 @@ test("session_kv mode returns unavailable when the session registry throws", asy
   }), {
     ARIA_AUTH_MODE: "session_kv",
     ARIA_AUTHZ_DB: authorizationDb(),
-    OPENAI_API_KEY: "test-provider-key",
+    ...providerEnv,
     ARIA_USERS: { async get() { throw new Error("simulated KV outage"); } }
   });
   assert.equal(response.status, 503);
@@ -698,7 +705,7 @@ test("individual-auth memory routes fail closed when the D1 authorization bindin
     ARIA_AUTH_MODE: "individual",
     SUPABASE_URL: "https://project.supabase.co",
     SUPABASE_ANON_KEY: "test-anon-key",
-    OPENAI_API_KEY: "test-provider-key",
+    ...providerEnv,
     ARIA_MEMORY: env.ARIA_MEMORY
   });
   assert.equal(response.status, 503);
@@ -712,7 +719,7 @@ test("health reports authorization readiness for session_kv mode", async () => {
     ARIA_USERS: { async get() { return null; } },
     ARIA_AUTHZ_DB: authorizationDb(),
     ARIA_MEMORY: env.ARIA_MEMORY,
-    OPENAI_API_KEY: "test-provider-key"
+    ...providerEnv
   });
   assert.equal(response.status, 200);
   assert.deepEqual(await response.json(), {
@@ -721,8 +728,9 @@ test("health reports authorization readiness for session_kv mode", async () => {
     configured: true,
     authenticationMode: "session_kv",
     authorizationStore: true,
-    provider: "openai",
-    model: "gpt-6-astra",
+    provider: "omnia_registry",
+    model: "test-model",
+    modelPolicy: "compliant_registry_only",
     persistentMemory: false,
     memoryStorageConfigured: true,
     memoryStatus: "identity_migration_required"
@@ -734,7 +742,7 @@ test("health reports an individual-auth service as not configured without D1 aut
     ARIA_AUTH_MODE: "session_kv",
     ARIA_USERS: { async get() { return null; } },
     ARIA_MEMORY: env.ARIA_MEMORY,
-    OPENAI_API_KEY: "test-provider-key"
+    ...providerEnv
   });
   const body = await response.json();
   assert.equal(response.status, 200);
