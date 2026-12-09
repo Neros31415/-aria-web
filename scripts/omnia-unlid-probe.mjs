@@ -25,14 +25,14 @@ export async function probe({ baseUrl, key, modelId, fetchImpl = fetch, timeoutM
   check("completion + strict identity", a.ok, a.ok ? `model=${a.parsed.reportedModel} trace=${a.traceId}` : `${a.lastError || a.error}`);
   // 3. Streaming: validate HTTP, exact model identity, content and reasoning deltas.
   try {
-    const r = await fetchImpl(baseUrl.replace(/\\/+$/, "") + "/chat/completions", {
+    const r = await fetchImpl(baseUrl.replace(/\/+$/, "") + "/chat/completions", {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: "Bearer " + key },
       body: JSON.stringify({ model: modelId, messages: [{ role: "user", content: "Réponds brièvement et utilise ton raisonnement." }], max_tokens: 120, temperature: 0, stream: true, stream_options: { include_usage: true } }),
       signal: AbortSignal.timeout(timeoutMs)
     });
     const raw = await r.text();
-    const chunks = raw.split(/\\r?\\n/).filter((line) => line.startsWith("data:")).map((line) => line.slice(5).trim()).filter((line) => line && line !== "[DONE]").map((line) => { try { return JSON.parse(line); } catch { return null; } }).filter(Boolean);
+    const chunks = raw.split(/\r?\n/).filter((line) => line.startsWith("data:")).map((line) => line.slice(5).trim()).filter((line) => line && line !== "[DONE]").map((line) => { try { return JSON.parse(line); } catch { return null; } }).filter(Boolean);
     const reported = chunks.map((chunk) => chunk.model).filter((value) => typeof value === "string");
     const identityOk = reported.length > 0 && reported.every((value) => value.toLowerCase() === modelId.toLowerCase() || value.toLowerCase() === "unlid/" + modelId.toLowerCase());
     const deltas = chunks.flatMap((chunk) => chunk.choices || []).map((choice) => choice.delta || {});
