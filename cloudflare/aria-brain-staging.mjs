@@ -161,6 +161,7 @@ import { candidates, chatThroughRegistry, describeRegistry, parseTurn } from "./
 import { describeAgents, normalizeContent, streamTurn } from "./omnia-intelligence.mjs";
 import { handleAgentRoute, isAgentRoute } from "./omnia-agent-routes.mjs";
 import { describeCognitiveAgents } from "./omnia-cognitive.mjs";
+import { handleMedia, mediaCapabilities } from "./omnia-media.mjs";
 
 export default {
   async fetch(req, env) {
@@ -217,7 +218,8 @@ export default {
       });
     }
     const agentRoute = isAgentRoute(url.pathname);
-    if (url.pathname !== "/chat" && url.pathname !== "/memory" && url.pathname !== "/models" && url.pathname !== "/agents" && !agentRoute) return json({ error: "not_found" }, 404);
+    const mediaRoute = url.pathname === "/media/capabilities" || /^\/media\/[a-z0-9-]{2,24}$/.test(url.pathname);
+    if (url.pathname !== "/chat" && url.pathname !== "/memory" && url.pathname !== "/models" && url.pathname !== "/agents" && !agentRoute && !mediaRoute) return json({ error: "not_found" }, 404);
     if (url.pathname === "/chat" && req.method !== "POST") return json({ error: "method_not_allowed" }, 405);
     if (url.pathname === "/memory" && !["GET", "PUT", "DELETE"].includes(req.method)) return json({ error: "method_not_allowed" }, 405);
     if (url.pathname === "/agents" && req.method !== "GET") return json({ error: "method_not_allowed" }, 405);
@@ -237,6 +239,15 @@ export default {
 
     if (url.pathname === "/models") return json(describeRegistry(env));
     if (url.pathname === "/agents") return json({ agents: describeAgents(env), cognitive: describeCognitiveAgents(env) });
+    if (url.pathname === "/media/capabilities") return json({ media: mediaCapabilities(env) });
+    if (mediaRoute) {
+      if (req.method !== "POST") return json({ error: "method_not_allowed" }, 405);
+      const raw = await readLimitedBody(req, 8_500_000);
+      if (raw.tooLarge) return json({ error: "request_too_large" }, 413);
+      let mediaBody; try { mediaBody = JSON.parse(raw.text || "null"); } catch { return json({ error: "invalid_json" }, 400); }
+      const out = await handleMedia(url.pathname.split("/").pop(), mediaBody, env, { journal: env.OMNIA_RUNS || null, owner: auth.ownerId ? "u_" + auth.ownerId : "legacy" });
+      return json(out.body, out.status);
+    }
     if (agentRoute) return handleAgentRoute(req, env, url, { json, headers, auth, readLimitedBody, authorizeMemoryOperation, validClientId, fetchImpl: (...a) => fetch(...a) });
 
     if (url.pathname === "/memory") {
