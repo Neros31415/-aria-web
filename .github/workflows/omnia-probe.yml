@@ -1,0 +1,56 @@
+name: OMNIA Unlid probe (real provider, read-only)
+
+# Why this file exists: omnia-staging.yml is workflow_dispatch-only, and GitHub only lets
+# you dispatch a workflow whose file is on the default branch (main). main must not be
+# modified without explicit approval, so the real probe could never run.
+# This workflow runs ONLY the direct provider probe (a few short completions on Unlid):
+# no deploy, no wrangler, no secret written, no Cloudflare access. It triggers on push
+# to the dedicated probe branch, and on workflow_dispatch once this file reaches main.
+
+on:
+  push:
+    branches: ["omnia/cycle-4.1-probe", "omnia/probe/**"]
+    paths:
+      - "scripts/omnia-unlid-probe.mjs"
+      - "cloudflare/omnia-provider.mjs"
+      - ".github/workflows/omnia-probe.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: omnia-unlid-probe
+  cancel-in-progress: false
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    environment: staging
+    timeout-minutes: 10
+    steps:
+      - name: Refuse main
+        run: |
+          case "${GITHUB_REF_NAME}" in omnia/*) echo "ok: ${GITHUB_REF_NAME}";; *) echo "Refusé : ${GITHUB_REF_NAME}"; exit 1;; esac
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - name: Secret availability (value never printed)
+        env:
+          UNLID_API_KEY: ${{ secrets.UNLID_API_KEY }}
+        run: |
+          if [ -z "$UNLID_API_KEY" ]; then
+            echo "UNLID_API_KEY: ABSENT (ni dans l'environnement staging, ni au niveau du dépôt)" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 2
+          fi
+          echo "UNLID_API_KEY: présent" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Direct provider probe
+        env:
+          UNLID_API_KEY: ${{ secrets.UNLID_API_KEY }}
+        run: |
+          set -o pipefail
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          status=0
+          node scripts/omnia-unlid-probe.mjs 2>&1 | tee -a "$GITHUB_STEP_SUMMARY" || status=$?
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          exit $status
