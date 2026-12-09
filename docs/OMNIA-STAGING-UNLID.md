@@ -33,9 +33,16 @@ Unknowns to confirm with the probe: exact `model` string echoed in responses (id
 **GitHub repository secrets** (Settings → Secrets and variables → Actions, works from a phone):
 `UNLID_API_KEY`, `OMNIA_RUN_SECRET`, `CLOUDFLARE_API_TOKEN` (Workers Scripts:Edit + KV + D1 read, account-scoped), `CLOUDFLARE_ACCOUNT_ID`, `OMNIA_STAGING_TOKEN` (a staging session token for the smoke test).
 
+## 2bis. Blocage constaté le 2026-12-10 et procédure de sonde réelle
+- **`omnia-staging.yml` ne peut pas être lancé** : GitHub n'autorise `workflow_dispatch` que pour un fichier présent sur la branche par défaut (`main`). L'API répond `404 workflow omnia-staging.yml not found on the default branch`. Le bouton « Run workflow » n'apparaît donc pas.
+- **Contournement sans toucher `main`** : `.github/workflows/omnia-probe.yml` lance uniquement la sonde (aucun déploiement, aucun accès Cloudflare) sur push vers `omnia/cycle-4.1-probe` ou `omnia/probe/**`.
+- **Secret absent** : la première exécution (run 48431004182) a trouvé `UNLID_API_KEY` vide dans l'environnement `staging` comme au niveau du dépôt.
+- **Pour lancer la sonde réelle** : ajouter `UNLID_API_KEY` (Settings → Secrets and variables → Actions, ou Environments → staging), puis Actions → le run « OMNIA Unlid probe » en échec → *Re-run all jobs*. Les secrets sont lus au moment de la relance.
+- Lecture du résultat : `PASS`/`FAIL` par contrôle ; `INFO stream reasoning delta` signifie que le fournisseur n'expose pas de delta de raisonnement en streaming. Ce n'est pas un échec et cela ne prouve pas que le modèle ne raisonne pas.
+
 ## 3. Staging-only procedure (all from GitHub → Actions → "OMNIA staging (manual only)", branch `omnia/cycle-4`)
 1. **Create the KV namespace** `OMNIA_RUNS_STAGING` (Cloudflare dashboard → Storage → KV) and copy its ID.
-2. **probe** — checks catalog, strict identity, native tool round-trip, usage. Must be all PASS.
+2. **probe** — checks catalog, strict identity, streaming (identity, content, termination; reasoning = INFO), native tool round-trip, usage. All blocking checks must PASS.
 3. **preflight** with `runs_kv_id` — runs the 146 tests, then refuses if the config targets another Worker, drops a live binding, contains a placeholder or a key, or routes to a non-compliant model.
 4. **deploy** with `runs_kv_id`, `confirm = DEPLOY-STAGING`, and `mark_verified = true` only if you accept the model after the probe (recorded with date, actor and run id). Deploy re-runs probe + preflight first, sets the two secrets, then deploys to `aria-brain-staging` only.
 5. **smoke** — `/health`, `/models` (routable, no secret), `/chat`, `/chat` stream, `/agent/run` tool loop, `/agent/runs` journal.
