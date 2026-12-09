@@ -19,6 +19,9 @@ export class GeoMap {
     this.undoStack = []; this.redoStack = [];
     this.tool = "pan"; this.op = "add";
     this.isolate = false;
+    this.selectedIds = new Set(); // individually selected elements (buildings)
+    this.hidden = new Set();      // elements hidden by the user
+    this.inspected = null;        // element shown in the inspector
     this.clipped = null;
     this.draft = null; // in-progress ring (mercator)
     this.pointers = new Map();
@@ -108,7 +111,10 @@ export class GeoMap {
       const ring = type === "polygon" ? G.normalizeRing(coords) : coords;
       if (ring.length < (type === "polygon" ? 3 : 2)) continue;
       const xs = ring.map((p) => p[0]), ys = ring.map((p) => p[1]);
-      this.features.push({ id: el.id, kind, type, coords: ring, bbox: [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)], name: t.name || null, highway: t.highway || null });
+      const h = parseFloat(t.height), lv = parseFloat(t["building:levels"]);
+      const height = kind !== "building" ? 0 : Number.isFinite(h) ? h : Number.isFinite(lv) ? lv * 3.2 : 10;
+      const heightSource = kind !== "building" ? null : Number.isFinite(h) ? "osm:height" : Number.isFinite(lv) ? "osm:levels" : "estimée";
+      this.features.push({ id: el.id, kind, type, coords: ring, bbox: [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)], name: t.name || null, highway: t.highway || null, height, heightSource });
       added++;
     }
     return added;
@@ -159,10 +165,10 @@ export class GeoMap {
     this.commit(G.regionInvert(this.region, this.viewRing()), "inversion (cadre visible)");
     return true;
   }
-  clearSelection() { if (this.region.length) this.commit([], "sélection effacée"); }
+  clearSelection() { this.selectedIds.clear(); this.inspected = null; this.isolate = false; if (this.region.length) this.commit([], "sélection effacée"); else { this.recomputeClip(); this.draw(); this.onChange(); } }
   undo() { if (!this.undoStack.length) return; this.redoStack.push(this.snapshot()); this.region = JSON.parse(this.undoStack.pop()); this.recomputeClip(); this.draw(); this.onChange(); }
   redo() { if (!this.redoStack.length) return; this.undoStack.push(this.snapshot()); this.region = JSON.parse(this.redoStack.pop()); this.recomputeClip(); this.draw(); this.onChange(); }
-  setIsolate(on) { this.isolate = on; this.recomputeClip(); this.draw(); this.onChange(); }
+  setIsolate(on) { if (on && !this.region.length && !this.selectedIds.size) return false; this.isolate = on; this.recomputeClip(); this.draw(); this.onChange(); }
 
   regionLonLat() { return this.region.map((poly) => poly.map((ring) => ring.map(G.unproject))); }
   measures() {
@@ -170,11 +176,55 @@ export class GeoMap {
     return { area: G.geodesicRegionArea(ll), perimeter: G.geodesicRegionPerimeter(ll), parts: this.region.length };
   }
 
+  centerLonLat() { return G.unproject([this.view.cx, this.view.cy]); }
+  footprintArea(f) { return G.geodesicRingArea(f.coords.map(G.unproject)); }
+  buildingFeature(f) {
+    return { ...G.regionToGeoJSON([[f.coords.map(G.unproject)]], { kind: f.kind, name: f.name, osm_way: f.id, height_m: +this.heightOf(f).toFixed(2), height_source: f.heightOverride != null ? "modifiée" : f.heightSource, footprint_m2: Math.round(this.footprintArea(f)) }) };
+  }
+  exportBuilding(id) { const f = this.byId(id); return JSON.stringify({ type: "FeatureCollection", features: [this.buildingFeature(f)], properties: { source: "© OpenStreetMap contributors", generator: "OMNIA" } }, null, 1); }
+  heightOf(f) { return f.heightOverride ?? f.height ?? 0; }
+  byId(id) { return this.features.find((f) => f.id === id) || null; }
+  centroid(ring) { let x = 0, y = 0; for (const p of ring) { x += p[0]; y += p[1]; } return [x / ring.length, y / ring.length]; }
+  /** Select buildings by height, inside the view or inside the current selection. */
+  selectBuildings({ min_height = -Infinity, max_height = Infinity, within_selection = false } = {}) {
+    const vr = this.viewRing();
+    const scope = within_selection && this.region.length ? (p) => G.pointInRegion(p, this.region) : (p) => G.pointInRing(p, vr);
+    const ids = this.features.filter((f) => f.kind === "building" && f.type === "polygon" && !this.hidden.has(f.id)
+      && this.heightOf(f) >= min_height && this.heightOf(f) <= max_height && scope(this.centroid(f.coords))).map((f) => f.id);
+    this.selectedIds = new Set(ids);
+    this.recomputeClip();
+    this.log({ kind: "map.buildings", ok: true, detail: `${ids.length} bâtiment(s) sélectionné(s)` });
+    this.draw(); this.onChange();
+    return ids.length;
+  }
+  toggleBuilding(id) {
+    this.selectedIds.has(id) ? this.selectedIds.delete(id) : this.selectedIds.add(id);
+    this.recomputeClip(); this.draw(); this.onChange();
+  }
+  setHeight(id, h) { const f = this.byId(id); if (!f) return; f.heightOverride = Math.max(0, Math.min(1000, h)); this.onChange(); this.draw(); }
+  hide(id) { this.hidden.add(id); this.selectedIds.delete(id); if (this.inspected === id) this.inspected = null; this.recomputeClip(); this.draw(); this.onChange(); }
+  showAll() { this.hidden.clear(); this.recomputeClip(); this.draw(); this.onChange(); }
+  /** Statistics for buildings in the selection (region and/or individually selected). */
+  buildingStats() {
+    const inScope = (f) => this.selectedIds.has(f.id) || (this.region.length && G.pointInRegion(this.centroid(f.coords), this.region));
+    const list = this.features.filter((f) => f.kind === "building" && f.type === "polygon" && !this.hidden.has(f.id) && inScope(f));
+    let area = 0, volume = 0, hsum = 0, hmax = 0, estimated = 0;
+    for (const f of list) {
+      const a = G.geodesicRingArea(f.coords.map(G.unproject)); const h = this.heightOf(f);
+      area += a; volume += a * h; hsum += h; hmax = Math.max(hmax, h); if (f.heightSource === "estimée" && f.heightOverride == null) estimated++;
+    }
+    return { count: list.length, footprint: area, volume, avgHeight: list.length ? hsum / list.length : 0, maxHeight: hmax, estimatedHeights: estimated };
+  }
+
   recomputeClip() {
+    if (this.isolate && !this.region.length && this.selectedIds.size) {
+      this.clipped = this.features.filter((f) => this.selectedIds.has(f.id)); return;
+    }
     if (!this.isolate || !this.region.length) { this.clipped = null; return; }
     const rb = this.regionBBox();
     const out = [];
     for (const f of this.features) {
+      if (this.hidden.has(f.id)) continue;
       if (f.bbox[2] < rb[0] || f.bbox[0] > rb[2] || f.bbox[3] < rb[1] || f.bbox[1] > rb[3]) continue;
       try {
         if (f.type === "polygon") {
@@ -200,9 +250,10 @@ export class GeoMap {
 
   // ── export ──
   exportGeoJSON() {
-    const features = [G.regionToGeoJSON(this.regionLonLat(), { role: "selection", ...this.measures() })];
-    for (const f of this.clipped || []) {
-      if (f.type === "polygon") features.push(G.regionToGeoJSON([f.poly.map((r) => r.map(G.unproject))], { kind: f.kind, name: f.name, osm_way: f.id }));
+    const features = this.region.length ? [G.regionToGeoJSON(this.regionLonLat(), { role: "selection", ...this.measures(), buildings: this.buildingStats() })] : [];
+    if (!this.region.length) for (const id of this.selectedIds) { const f = this.byId(id); if (f) features.push(this.buildingFeature(f)); }
+    for (const f of this.region.length ? this.clipped || [] : []) {
+      if (f.type === "polygon") features.push(G.regionToGeoJSON([f.poly.map((r) => r.map(G.unproject))], { kind: f.kind, name: f.name, osm_way: f.id, ...(f.kind === "building" ? { height_m: +this.heightOf(f).toFixed(2) } : {}) }));
       else features.push({ type: "Feature", properties: { kind: f.kind, name: f.name, osm_way: f.id }, geometry: { type: "LineString", coordinates: f.coords.map(G.unproject) } });
     }
     return JSON.stringify({ type: "FeatureCollection", features, properties: { source: "© OpenStreetMap contributors", generator: "OMNIA" } }, null, 1);
@@ -244,7 +295,7 @@ export class GeoMap {
     const T = (p) => this.toScreen(p);
     const vr = this.viewRing(); const xs = vr.map((p) => p[0]), ys = vr.map((p) => p[1]);
     const vb = [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
-    const visible = (f) => !(f.bbox[2] < vb[0] || f.bbox[0] > vb[2] || f.bbox[3] < vb[1] || f.bbox[1] > vb[3]);
+    const visible = (f) => !this.hidden.has(f.id) && !(f.bbox[2] < vb[0] || f.bbox[0] > vb[2] || f.bbox[3] < vb[1] || f.bbox[1] > vb[3]);
     if (this.isolate && this.clipped) {
       g.globalAlpha = 0.08; this.paintFeatures(g, this.features.filter(visible), T, 1); g.globalAlpha = 1;
       this.paintFeatures(g, this.clipped, T, 1.25);
@@ -284,7 +335,8 @@ export class GeoMap {
       if (f.type === "polygon") {
         const rings = f.poly || [f.coords];
         for (const r of rings) this.tracePath(g, r, T, true);
-        if (f.kind === "building") { g.fillStyle = "rgba(220,228,238,0.07)"; g.strokeStyle = "rgba(232,238,246,0.75)"; g.lineWidth = 0.7 * k; }
+        if (f.kind === "building" && (this.selectedIds.has(f.id) || this.inspected === f.id)) { g.fillStyle = "rgba(255,255,255,0.22)"; g.strokeStyle = "#fff"; g.lineWidth = 1.4 * k; }
+        else if (f.kind === "building") { g.fillStyle = "rgba(220,228,238,0.07)"; g.strokeStyle = "rgba(232,238,246,0.75)"; g.lineWidth = 0.7 * k; }
         else if (f.kind === "water") { g.fillStyle = "rgba(150,175,205,0.16)"; g.strokeStyle = "rgba(160,185,210,0.6)"; g.lineWidth = 0.8 * k; }
         else { g.fillStyle = "rgba(255,255,255,0.025)"; g.strokeStyle = "rgba(140,150,160,0.45)"; g.lineWidth = 0.6 * k; }
         g.fill("evenodd"); g.stroke();
@@ -377,7 +429,10 @@ export class GeoMap {
       } else if (this.tool === "brush") {
         this.draft = null; this.applyBrush(); this.draw();
       } else if (this.tool === "point") {
-        if (!this.selectFeatureAt(p)) this.log({ kind: "map.select", ok: false, detail: "Aucun bâtiment sous le point" });
+        const w = this.toWorld(p);
+        const hit = [...this.features].reverse().find((f) => f.type === "polygon" && f.kind === "building" && !this.hidden.has(f.id) && G.pointInRing(w, f.coords));
+        if (!hit) this.log({ kind: "map.select", ok: false, detail: "Aucun bâtiment sous le point" });
+        else { this.inspected = hit.id; this.toggleBuilding(hit.id); }
       } else if (this.tool === "edit" && this.dragVertex) {
         // The pre-drag snapshot was pushed by nearestVertex().
         this.dragVertex = null; this.redoStack = [];

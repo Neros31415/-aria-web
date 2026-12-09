@@ -94,3 +94,14 @@ test("projection round-trips and GeoJSON rings are closed", () => {
 test("Douglas–Peucker keeps endpoints and drops collinear points", () => {
   assert.deepEqual(G.simplifyLine([[0, 0], [1, 0.0001], [2, 0], [3, 5]], 0.01), [[0, 0], [2, 0], [3, 5]]);
 });
+
+test("ear clipping triangulates concave footprints with exact area", async () => {
+  const { triangulate } = await import("../omnia/map3d.js");
+  const L = [[0, 0], [4, 0], [4, 1], [1, 1], [1, 3], [0, 3]]; // L-shape, area 6
+  for (const ring of [L, L.slice().reverse()]) {
+    const tris = triangulate(ring);
+    assert.equal(tris.length, ring.length - 2);
+    const sum = tris.reduce((s, [a, b, c]) => s + Math.abs(G.ringArea([ring[a], ring[b], ring[c]])), 0);
+    close(sum, 6, "triangulated area");
+  }
+});
