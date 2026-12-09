@@ -159,6 +159,8 @@ async function authenticateRequest(req, env) {
 
 import { candidates, chatThroughRegistry, describeRegistry, parseTurn } from "./omnia-model-registry.mjs";
 import { describeAgents, normalizeContent, streamTurn } from "./omnia-intelligence.mjs";
+import { handleAgentRoute, isAgentRoute } from "./omnia-agent-routes.mjs";
+import { describeCognitiveAgents } from "./omnia-cognitive.mjs";
 
 export default {
   async fetch(req, env) {
@@ -214,7 +216,8 @@ export default {
         memoryStatus
       });
     }
-    if (url.pathname !== "/chat" && url.pathname !== "/memory" && url.pathname !== "/models" && url.pathname !== "/agents") return json({ error: "not_found" }, 404);
+    const agentRoute = isAgentRoute(url.pathname);
+    if (url.pathname !== "/chat" && url.pathname !== "/memory" && url.pathname !== "/models" && url.pathname !== "/agents" && !agentRoute) return json({ error: "not_found" }, 404);
     if (url.pathname === "/chat" && req.method !== "POST") return json({ error: "method_not_allowed" }, 405);
     if (url.pathname === "/memory" && !["GET", "PUT", "DELETE"].includes(req.method)) return json({ error: "method_not_allowed" }, 405);
     if (url.pathname === "/agents" && req.method !== "GET") return json({ error: "method_not_allowed" }, 405);
@@ -233,7 +236,8 @@ export default {
       typeof value === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
 
     if (url.pathname === "/models") return json(describeRegistry(env));
-    if (url.pathname === "/agents") return json({ agents: describeAgents(env) });
+    if (url.pathname === "/agents") return json({ agents: describeAgents(env), cognitive: describeCognitiveAgents(env) });
+    if (agentRoute) return handleAgentRoute(req, env, url, { json, headers, auth, readLimitedBody, authorizeMemoryOperation, validClientId, fetchImpl: (...a) => fetch(...a) });
 
     if (url.pathname === "/memory") {
       if (individualAuth && !canonicalAccountIdentity) {
