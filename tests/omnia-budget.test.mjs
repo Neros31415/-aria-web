@@ -13,7 +13,9 @@ import worker from "../cloudflare/aria-brain-staging.mjs";
 
 beforeEach(() => resetMemoryLedger());
 
-const kv = () => { const m = new Map(); return { async get(k, t) { const v = m.get(k); return v === undefined ? null : t === "json" ? JSON.parse(v) : v; }, async put(k, v) { m.set(k, v); } }; };
+// Test double of an ATOMIC ledger (atomic + transact, as a Durable Object would provide): since V2,
+// spend is refused on a plain KV binding (ledger_not_atomic — see omnia-v2-ledger.test.mjs).
+const kv = () => { const m = new Map(); let lock = Promise.resolve(); return { atomic: true, transact(fn) { const run = lock.then(() => fn()); lock = run.catch(() => {}); return run; }, async get(k, t) { const v = m.get(k); return v === undefined ? null : t === "json" ? JSON.parse(v) : v; }, async put(k, v) { m.set(k, v); } }; };
 const TODAY = new Date().toISOString().slice(0, 10);
 const ZERO = { inputUsdPerM: 0, outputUsdPerM: 0, checkedAt: TODAY };
 const PRICED = { inputUsdPerM: 1, outputUsdPerM: 2 };
@@ -297,7 +299,7 @@ test("E1 · wrong identity with a positive reported cost: cost recorded (day + m
   const r = await completeAcross(env, [idModel()], { messages: [{ role: "user", content: "x" }] }, { fetchImpl: respond(reply1("vendor/other-paid", { prompt_tokens: 5, completion_tokens: 1, cost: 0.42 })) });
   assert.equal(r.ok, false);
   assert.equal(r.lastError, "model_identity_mismatch");
-  assert.deepEqual(r.attempts.at(-1), { id: "fm", status: "model_identity_mismatch", reported: "vendor/other-paid", reportedCostUsd: 0.42 });
+  assert.deepEqual(r.attempts.at(-1), { id: "fm", status: "model_identity_mismatch", reported: "vendor/other-paid", reportedCostUsd: 0.42, ledger: "recorded" });
   const s = await budgetStatus(env);
   assert.equal(s.today.spentUsd, 0.42);
   assert.equal(s.month.spentUsd, 0.42);
@@ -310,6 +312,7 @@ test("E1 · wrong identity with a positive reported cost: cost recorded (day + m
 
 test("E1 · wrong or missing identity without a reported cost: blocked, cost stays UNKNOWN (not 0)", async () => {
   for (const model of ["vendor/other", undefined]) {
+    resetMemoryLedger(); // each case is a separate deployment (fail-closed locks are per isolate)
     const env = { OMNIA_PROVIDER_KEY_A: "k", OMNIA_LEDGER: kv() };
     await completeAcross(env, [idModel()], { messages: [{ role: "user", content: "x" }] }, { fetchImpl: respond(reply1(model, { prompt_tokens: 5, completion_tokens: 1 })) });
     const s = await budgetStatus(env);

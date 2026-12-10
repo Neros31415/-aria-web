@@ -129,39 +129,75 @@ export function estimateCostUsd(model, { promptTokens = 0, maxTokens = 0, images
 }
 
 // ── Ledger ────────────────────────────────────────────────────────────────────
-// KV-compatible store ({get(k,"json"), put(k,v,opts)}). Without the OMNIA_LEDGER
-// binding a per-isolate memory ledger is used: enough for free-tier quotas, but
-// PAID calls are refused (spend must be durable).
+// Stores (never assumed atomic):
+//   · Workers KV binding (OMNIA_LEDGER): durable but eventually consistent, last-write-wins,
+//     1 write/s per key. Its read-modify-write cannot be made atomic across isolates, so it is
+//     accepted for FREE / LOCAL calls only (estimate 0); any spend is refused (ledger_not_atomic).
+//   · Atomic ledger: an OMNIA_LEDGER object that declares `atomic: true` AND provides
+//     `transact(fn)`, running fn with exclusive access to the same store (what a Durable Object
+//     fronting its transactional storage provides). No such binding exists yet (cycle B).
+//   · Without a binding: a per-isolate memory ledger (not durable: spend refused too).
+// Every store operation is bounded by OMNIA_LEDGER_TIMEOUT_MS (default 3000, 100–5000):
+// a timed-out operation is a failure (its outcome is unknown, so the call is refused).
 const memoryStore = new Map();
 export const memoryLedger = {
-  durable: false,
+  durable: false, atomic: false,
   async get(k) { const v = memoryStore.get(k); return v === undefined ? null : JSON.parse(v); },
   async put(k, v) { memoryStore.set(k, typeof v === "string" ? v : JSON.stringify(v)); }
 };
-export function resetMemoryLedger() { memoryStore.clear(); minuteCounts.clear(); }
+// Fail-closed locks local to this isolate, used when the ledger could not record something it
+// had to record (settlement, violation block). They are consulted before the store.
+const localLocks = new Map(); // modelId → { reason, detail, at }
+export function resetMemoryLedger() { memoryStore.clear(); minuteCounts.clear(); localLocks.clear(); chains = new WeakMap(); }
+
+const ledgerTimeout = (env) => { const n = Number(env?.OMNIA_LEDGER_TIMEOUT_MS); return Number.isFinite(n) && n >= 100 ? Math.min(n, 5000) : 3000; };
+function bounded(promise, ms, what) {
+  let timer;
+  const timeout = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("ledger_timeout:" + what)), ms); });
+  return Promise.race([Promise.resolve(promise), timeout]).finally(() => clearTimeout(timer));
+}
 
 function ledgerFor(env) {
   const kv = env?.OMNIA_LEDGER;
-  // Ledger records expire after 40 days, except pricing blocks: those stay until a human removes them.
-  if (kv && typeof kv.get === "function" && typeof kv.put === "function") return { durable: true, get: (k) => kv.get(k, "json"), put: (k, v) => kv.put(k, JSON.stringify(v), k.startsWith("budget:blocked:") ? {} : { expirationTtl: 40 * 86400 }) };
-  return memoryLedger;
+  const ms = ledgerTimeout(env);
+  if (kv && typeof kv.get === "function" && typeof kv.put === "function") {
+    // Ledger records expire after 40 days, except pricing blocks: those stay until a human removes them.
+    const atomic = kv.atomic === true && typeof kv.transact === "function";
+    return {
+      store: kv, durable: true, atomic,
+      get: (k) => bounded(kv.get(k, "json"), ms, "get"),
+      put: (k, v) => bounded(kv.put(k, JSON.stringify(v), k.startsWith("budget:blocked:") ? {} : { expirationTtl: 40 * 86400 }), ms, "put"),
+      transact: atomic ? (fn) => bounded(kv.transact(fn), ms * 4, "transact") : null
+    };
+  }
+  return { store: memoryLedger, durable: false, atomic: false, get: memoryLedger.get, put: memoryLedger.put, transact: null };
 }
 
-// One promise chain per isolate serializes read-modify-write on the ledger so
-// parallel requests cannot both pass a check that only one of them fits in.
-let chain = Promise.resolve();
-const serialize = (fn) => { const next = chain.then(fn, fn); chain = next.catch(() => {}); return next; };
+// Read-modify-write is serialized PER STORE inside an isolate (a stuck store cannot block the
+// others; the timeout bounds how long it can block its own queue). Across isolates only an
+// atomic ledger's transact() gives exclusivity.
+let chains = new WeakMap();
+const serialize = (store, fn) => {
+  const prev = chains.get(store) || Promise.resolve();
+  const next = prev.then(fn, fn);
+  chains.set(store, next.catch(() => {}));
+  return next;
+};
 const minuteCounts = new Map();  // `${scope}:${minute}` → n (per isolate)
 
 const dayKey = (d) => d.toISOString().slice(0, 10);
 const monthKey = (d) => d.toISOString().slice(0, 7);
 const scopeOf = (model, provider) => ({ model: model.id, provider: provider?.id || model.provider || null });
 
+// Audit journal: best effort (it is not a control). A failed log write never refuses a call;
+// control writes (counters, reservations, blocks) are mandatory.
 async function log(ledger, now, entry) {
-  const key = "budget:log:" + dayKey(now);
-  const list = (await ledger.get(key)) || [];
-  list.push({ at: now.toISOString(), ...entry });
-  await ledger.put(key, list.slice(-MAX_LOG));
+  try {
+    const key = "budget:log:" + dayKey(now);
+    const list = (await ledger.get(key)) || [];
+    list.push({ at: now.toISOString(), ...entry });
+    await ledger.put(key, list.slice(-MAX_LOG));
+  } catch { /* journal only */ }
 }
 
 /**
@@ -172,11 +208,13 @@ export async function authorize(env, model, { provider, estimate = {}, now = new
   const ledger = ledgerFor(env);
   const access = accessOf(model, provider);
   const scope = scopeOf(model, provider);
-  return serialize(async () => {
+  const body = async () => {
     try {
       const deny = async (reason, extra = {}) => { await log(ledger, now, { decision: "deny", reason, access, ...scope, ...extra }); return { ok: false, reason, access, ...extra }; };
       const issues = policyIssues(model, env, provider, now);
       if (issues.length) return deny(issues[0], { issues });
+      const lock = localLocks.get(model.id);
+      if (lock) return deny(lock.reason, { detail: lock.detail });
       const blocked = await ledger.get("budget:blocked:" + model.id);
       if (blocked?.reason) return deny(blocked.reason === "reported_cost_on_free_model" ? "pricing_changed" : "model_blocked", { detail: blocked.reason });
       const day = dayKey(now), month = monthKey(now);
@@ -189,15 +227,16 @@ export async function authorize(env, model, { provider, estimate = {}, now = new
       const rpm = model.limits?.requestsPerMinute ?? provider?.limits?.requestsPerMinute;
       const minuteKey = `${scope.provider || scope.model}:${minute}`;
       if (Number.isFinite(rpm) && (minuteCounts.get(minuteKey) || 0) + 1 > rpm) return deny("quota_exhausted_minute", { limit: rpm });
-      // Spend (PAID only — free classes estimate to 0).
+      // Spend (PAID / TRIAL only — free classes estimate to 0).
       let usd = estimateCostUsd({ ...model, access }, estimate);
       if (usd === null) return deny("cost_unestimable");
       if (usd > 0) {
         if (!ledger.durable) return deny("ledger_unavailable");
+        if (!ledger.atomic) return deny("ledger_not_atomic");
         const cfg = budgetConfig(env);
         const monthRec = (await ledger.get("budget:month:" + month)) || { spentUsd: 0 };
-        // The estimate is written to the ledger now (inside the serialized section), so a
-        // parallel call sees it immediately; settle() later replaces it with the real cost.
+        // The estimate is written now (inside the exclusive section), so a parallel call sees
+        // it; settle() later replaces it with the real cost.
         const eur = (x) => x * cfg.eurPerUsd;
         if (eur(dayRec.spentUsd + usd) > cfg.dailyEur) return deny("daily_budget_exhausted", { estimateUsd: usd });
         if (eur(monthRec.spentUsd + usd) > cfg.monthlyEur) return deny("monthly_budget_exhausted", { estimateUsd: usd });
@@ -215,11 +254,13 @@ export async function authorize(env, model, { provider, estimate = {}, now = new
     } catch {
       return { ok: false, reason: "budget_guard_error", access };
     }
-  });
+  };
+  return serialize(ledger.store, () => (ledger.atomic ? ledger.transact(body) : body()).catch(() => ({ ok: false, reason: "budget_guard_error", access })));
 }
 
 /**
- * Settle a reservation with the actual cost.
+ * Settle a reservation with the actual cost. NEVER throws: returns { ok:true } or
+ * { ok:false, reason } — on failure the model is locked in this isolate (fail closed).
  *   actualUsd  real cost (provider-reported or computed from a non-zero price); null = unknown.
  *              An unknown cost is journaled as such, never recorded as 0.
  *   violation  non-conformity of the response (e.g. model_identity_mismatch): the model is
@@ -227,37 +268,44 @@ export async function authorize(env, model, { provider, estimate = {}, now = new
  * A free/local model that reports a non-zero cost is blocked until a human re-verifies its pricing.
  */
 export async function settle(env, reservation, { actualUsd = null, violation = null, reportedModel = null, now = new Date() } = {}) {
-  if (!reservation) return;
+  if (!reservation) return { ok: true };
   const ledger = ledgerFor(env);
   const known = Number.isFinite(actualUsd) && actualUsd >= 0;
-  return serialize(async () => {
-    const free = reservation.access === "FREE_PERMANENT" || reservation.access === "LOCAL";
-    const unexpected = free && known && actualUsd > 0;
+  const free = reservation.access === "FREE_PERMANENT" || reservation.access === "LOCAL";
+  const unexpected = free && known && actualUsd > 0;
+  // Locks are taken BEFORE any I/O: a violation blocks this isolate even if the store is down.
+  if (violation || unexpected) localLocks.set(reservation.modelId, { reason: violation ? "model_blocked" : "pricing_changed", detail: violation || "reported_cost_on_free_model", at: now.toISOString() });
+  const body = async () => {
     if (violation || unexpected) {
       const reason = violation || "reported_cost_on_free_model";
       await ledger.put("budget:blocked:" + reservation.modelId, { reason, reportedUsd: known ? actualUsd : null, costKnown: known, reportedModel: typeof reportedModel === "string" ? reportedModel.slice(0, 120) : null, at: now.toISOString() });
       await log(ledger, now, { decision: "violation", reason: violation || "pricing_changed", model: reservation.modelId, reportedUsd: known ? actualUsd : null, costKnown: known });
     }
     if (!known) await log(ledger, now, { decision: "warning", reason: "cost_unverified", model: reservation.modelId, access: reservation.access });
-    if (free) {
-      if (unexpected) {
-        for (const k of ["budget:day:" + reservation.day, "budget:month:" + reservation.month]) {
-          const rec = (await ledger.get(k)) || { spentUsd: 0, requests: {}, providers: {} };
-          rec.spentUsd = +(rec.spentUsd + actualUsd).toFixed(6);
-          await ledger.put(k, rec);
-        }
-      }
-      return;
+    const delta = free ? (unexpected ? actualUsd : 0) : known ? actualUsd - reservation.estimateUsd : 0;
+    // Control writes (mandatory): the real cost delta, and the count of calls whose cost could
+    // not be verified (an unknown cost is a spending fact, not a journal detail).
+    const dayK = "budget:day:" + reservation.day;
+    if (delta !== 0 || !known) {
+      const rec = (await ledger.get(dayK)) || { spentUsd: 0, requests: {}, providers: {} };
+      if (delta !== 0) rec.spentUsd = Math.max(0, +(rec.spentUsd + delta).toFixed(6));
+      if (!known) { rec.unverified ||= {}; rec.unverified[reservation.modelId] = (rec.unverified[reservation.modelId] || 0) + 1; }
+      await ledger.put(dayK, rec);
     }
-    if (known && actualUsd !== reservation.estimateUsd) {
-      const delta = actualUsd - reservation.estimateUsd;
-      for (const k of ["budget:day:" + reservation.day, "budget:month:" + reservation.month]) {
-        const rec = (await ledger.get(k)) || { spentUsd: 0, requests: {}, providers: {} };
-        rec.spentUsd = Math.max(0, +(rec.spentUsd + delta).toFixed(6));
-        await ledger.put(k, rec);
-      }
+    if (delta !== 0) {
+      const k = "budget:month:" + reservation.month;
+      const rec = (await ledger.get(k)) || { spentUsd: 0 };
+      rec.spentUsd = Math.max(0, +(rec.spentUsd + delta).toFixed(6));
+      await ledger.put(k, rec);
     }
-  });
+    return { ok: true };
+  };
+  try {
+    return await serialize(ledger.store, () => (ledger.atomic ? ledger.transact(body) : body()));
+  } catch {
+    if (!localLocks.has(reservation.modelId)) localLocks.set(reservation.modelId, { reason: "ledger_settle_failed", detail: violation || (unexpected ? "reported_cost_on_free_model" : "settlement_unrecorded"), at: now.toISOString() });
+    return { ok: false, reason: "ledger_settle_failed" };
+  }
 }
 
 /** Secret-free snapshot for GET /api/v1/budget. */
@@ -273,9 +321,10 @@ export async function budgetStatus(env, { now = new Date() } = {}) {
       paidEndpointsEnabled: cfg.paidEnabled, unknownPriceAllowed: false, promotionalEndpointsEnabled: cfg.promotionalEnabled,
       eurPerUsd: cfg.eurPerUsd, allowedByDefault: ["FREE_PERMANENT", "LOCAL"]
     },
-    violations: ledger.durable ? cfg.violations : [...cfg.violations, "ledger_not_durable"],
-    ledger: { durable: ledger.durable },
-    today: { date: dayKey(now), spentUsd: day.spentUsd, requests: day.requests, providers: day.providers },
+    violations: [...cfg.violations, ...(ledger.durable ? [] : ["ledger_not_durable"]), ...(ledger.atomic ? [] : ["ledger_not_atomic"])],
+    ledger: { durable: ledger.durable, atomic: ledger.atomic },
+    locks: [...localLocks].map(([model, l]) => ({ model, reason: l.reason, detail: l.detail, at: l.at })),
+    today: { date: dayKey(now), spentUsd: day.spentUsd, requests: day.requests, providers: day.providers, unverifiedCost: day.unverified || {} },
     month: { month: monthKey(now), spentUsd: month.spentUsd },
     recentDecisions: decisions
   };

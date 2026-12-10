@@ -55,8 +55,10 @@ export async function verifyKeyLimit({ baseUrl, key, path = "/key", maxLimitUsd 
   return { ok: true, limit: d.limit, remaining: d.limit_remaining, detail: `limit=${d.limit} remaining=${d.limit_remaining} reset=${typeof d.limit_reset === "string" ? d.limit_reset : "aucun"} usage=${num(d.usage) ? d.usage : "?"} is_free_tier=${typeof d.is_free_tier === "boolean" ? d.is_free_tier : "?"}` };
 }
 
-// Run-scoped ledger: the daily/monthly caps apply to this probe run.
-const runLedger = () => { const m = new Map(); return { async get(k, t) { const v = m.get(k); return v === undefined ? null : t === "json" ? JSON.parse(v) : v; }, async put(k, v) { m.set(k, v); } }; };
+// Run-scoped ledger: the daily/monthly caps apply to this probe run. It lives in this single
+// process and nothing else writes to it, so transact() (an in-process exclusive queue) is a real
+// atomicity guarantee here — unlike a shared KV namespace.
+const runLedger = () => { const m = new Map(); let lock = Promise.resolve(); return { atomic: true, transact(fn) { const run = lock.then(() => fn()); lock = run.catch(() => {}); return run; }, async get(k, t) { const v = m.get(k); return v === undefined ? null : t === "json" ? JSON.parse(v) : v; }, async put(k, v) { m.set(k, v); } }; };
 
 export async function probe({ baseUrl, key, modelId, provider = "unlid", access, pricing, toolCalling, single = false, maxKeyLimitUsd = 0, budgetEnv = {}, fetchImpl = fetch, timeoutMs = 90_000, log = console.log }) {
   const target = PROBE_TARGETS[provider] || {};

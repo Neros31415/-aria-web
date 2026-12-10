@@ -8,6 +8,9 @@ import worker from "../cloudflare/aria-brain-staging.mjs";
 import { completeAcross, costOf, identityMatches, parseCompletion } from "../cloudflare/omnia-provider.mjs";
 import { callModel, drive, newRun } from "../cloudflare/omnia-cognitive.mjs";
 import { candidates } from "../cloudflare/omnia-model-registry.mjs";
+import { resetMemoryLedger } from "../cloudflare/omnia-budget.mjs";
+// Each test is a fresh deployment: fail-closed locks are per isolate (V2) and must not leak between tests.
+beforeEach(() => resetMemoryLedger());
 
 const MODEL_ID = "deepseek-v4.1-flash-abliterated";
 const KEY = "ul-test-0123456789abcdef";
@@ -52,7 +55,8 @@ const unlid = (over = {}) => ({
 });
 // Unlid is PAID: these tests exercise the paid path with an explicit, test-only budget opt-in
 // and a durable (in-test) ledger. Default configuration (budget 0) refuses it — see omnia-budget tests.
-const memKv = () => { const m = new Map(); return { async get(k, t) { const v = m.get(k); return v === undefined ? null : t === "json" ? JSON.parse(v) : v; }, async put(k, v) { m.set(k, v); } }; };
+// Atomic ledger double (atomic + transact): since V2, spend requires an atomic ledger.
+const memKv = () => { const m = new Map(); let lock = Promise.resolve(); return { atomic: true, transact(fn) { const run = lock.then(() => fn()); lock = run.catch(() => {}); return run; }, async get(k, t) { const v = m.get(k); return v === undefined ? null : t === "json" ? JSON.parse(v) : v; }, async put(k, v) { m.set(k, v); } }; };
 const PAID_OPT_IN = { OMNIA_PAID_ENDPOINTS_ENABLED: "true", OMNIA_DAILY_BUDGET: "5", OMNIA_MONTHLY_BUDGET: "20" };
 const envOf = (models, extra = {}) => ({ OMNIA_PROVIDER_KEY_UNLID: KEY, OMNIA_MODEL_REGISTRY: JSON.stringify({ defaults: { text: "unlid-dsv41-flash-abl" }, models }), ...PAID_OPT_IN, OMNIA_LEDGER: memKv(), ...extra });
 
@@ -386,6 +390,7 @@ test("probe --single (cycle B): one catalog read + exactly ONE inference request
   // a failing provider is NOT retried in single mode
   requests = [];
   handler = withKey((e, res) => freeCatalog(e, res) || reply(res, { error: { message: "busy" } }, 503));
+  resetMemoryLedger(); // a new probe run is a new process: no lock carried over
   const failed = await probe({ provider: "openrouter", single: true, baseUrl: base + "/v1", key: KEY, modelId: MODEL_ID, log: () => {}, timeoutMs: 2000 });
   assert.equal(failed.ok, false);
   assert.equal(requests.filter((r) => r.path === "/v1/chat/completions").length, 1);
@@ -393,6 +398,7 @@ test("probe --single (cycle B): one catalog read + exactly ONE inference request
   for (const usage of [{ prompt_tokens: 9, completion_tokens: 1, cost: 0.00002 }, { prompt_tokens: 9, completion_tokens: 1 }]) {
     requests = [];
     handler = withKey((e, res) => freeCatalog(e, res) || reply(res, completion("OK", { usage })));
+    resetMemoryLedger(); // a new probe run is a new process: no lock carried over
     const r = await probe({ provider: "openrouter", single: true, baseUrl: base + "/v1", key: KEY, modelId: MODEL_ID, log: () => {}, timeoutMs: 2000 });
     assert.equal(r.ok, false, JSON.stringify(usage));
     assert.equal(r.results.find((x) => x.name === "reported cost is exactly 0").ok, false);
@@ -456,6 +462,7 @@ test("E2: the accepted maximum is 0 by default, configurable up to 1 USD; invali
 test("E1 (probe): a rejected response still reports the cost it carried — never 'absent' or 0 by assumption", async () => {
   for (const [usage, expected] of [[{ prompt_tokens: 9, completion_tokens: 1, cost: 0.3 }, /coût renvoyé : 0\.3/], [{ prompt_tokens: 9, completion_tokens: 1 }, /coût renvoyé : non renvoyé/]]) {
     requests = [];
+    resetMemoryLedger(); // a new probe run is a new process: no lock carried over
     handler = withKey((e, res) => e.path === "/v1/models" ? freeModels(e, res) : reply(res, completion("OK", { model: "other/paid-model", usage })));
     const out = await orProbe({ log: () => {} });
     assert.equal(out.ok, false);

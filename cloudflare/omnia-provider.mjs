@@ -223,9 +223,12 @@ export async function completeAcross(env, models, request, { fetchImpl = fetch }
     // wrong model (or without identity) blocks this model durably, with whatever cost it reported.
     const actualUsd = costOf(parsed.usage, model.pricing);
     const violation = !parsed.ok && /^model_identity/.test(parsed.code) ? parsed.code : null;
-    await settle(env, r.reservation, { actualUsd, violation, reportedModel: parsed.reported ?? null });
-    if (!parsed.ok) { attempts.push({ id: model.id, status: parsed.code, reported: parsed.reported, reportedCostUsd: parsed.usage?.reportedCostUsd ?? null }); lastError = { code: parsed.code }; continue; }
-    return { ok: true, model, parsed, attempts, traceId: r.traceId };
+    // settle() never throws; when it could not record, the model is locked (fail closed) and the
+    // already-produced answer is flagged: the cost was incurred whether or not it is delivered.
+    const settled = await settle(env, r.reservation, { actualUsd, violation, reportedModel: parsed.reported ?? null });
+    const ledgerState = settled?.ok === false ? "unrecorded" : "recorded";
+    if (!parsed.ok) { attempts.push({ id: model.id, status: parsed.code, reported: parsed.reported, reportedCostUsd: parsed.usage?.reportedCostUsd ?? null, ledger: ledgerState }); lastError = { code: parsed.code }; continue; }
+    return { ok: true, model, parsed, attempts, traceId: r.traceId, ledger: ledgerState };
   }
   return { ok: false, error: models.length ? "compliant_models_unavailable" : "no_compliant_model", lastError: lastError?.code || null, attempts };
 }
