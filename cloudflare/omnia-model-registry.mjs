@@ -1,4 +1,4 @@
-import { completeAcross, describeProvider } from "./omnia-provider.mjs";
+import { completeAcross, describeProvider, keyEndpointIssue } from "./omnia-provider.mjs";
 import { policyIssues, accessOf, ACCESS_CLASSES, bindProvider, providerOf } from "./omnia-budget.mjs";
 export { providerOf };
 
@@ -126,6 +126,10 @@ export function complianceIssues(model, env, modality = "text") {
   if (model.apiKeySecret !== null) {
     if (!KEY_NAME.test(model.apiKeySecret || "")) issues.push("api_key_secret_name_invalid");
     else if (!env?.[model.apiKeySecret]) issues.push("api_key_secret_missing");
+    // V7: a provider's key may only be sent to that provider's origin.
+    const declared = env?.OMNIA_MODEL_REGISTRY ? loadRegistry(env).providers : [];
+    const keyIssue = keyEndpointIssue(model, provider ? [provider, ...declared] : declared);
+    if (keyIssue) issues.push(keyIssue);
   }
   if (!Array.isArray(model.modalities) || !model.modalities.includes(modality)) issues.push("modality_unsupported");
   if (model.timeoutMs !== undefined && !(Number.isFinite(model.timeoutMs) && model.timeoutMs >= 100 && model.timeoutMs <= 180_000)) issues.push("timeout_invalid");
@@ -225,7 +229,7 @@ export async function chatThroughRegistry(env, { messages, requested, maxTokens 
   const list = sel.models;
   if (!list.length) return { ok: false, error: "no_compliant_model", attempts: [] };
   const r = await completeAcross(env, list, { messages, maxTokens, temperature }, { fetchImpl });
-  if (!r.ok) return { ok: false, error: sel.mode === "pinned" ? "requested_model_failed" : r.error, requested: sel.requested, status: undefined, cause: r.lastError || r.message || null, attempts: r.attempts };
+  if (!r.ok) return { ok: false, error: sel.mode === "pinned" ? "requested_model_failed" : r.error, requested: sel.requested, status: undefined, cause: r.lastError || null, attempts: r.attempts };
   const text = r.parsed.content;
   if (typeof text !== "string" || !text.trim()) return { ok: false, error: "compliant_models_unavailable", cause: "empty_response", attempts: r.attempts };
   const m = r.model;

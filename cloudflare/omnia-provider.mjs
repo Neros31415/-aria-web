@@ -7,6 +7,7 @@
 // pass registry candidates, which are compliant by construction.
 
 import { authorize, settle, providerOf } from "./omnia-budget.mjs";
+import { sanitizeProviderString } from "./omnia-secrets.mjs";
 
 export const PROVIDER_DEFAULTS = Object.freeze({
   timeoutMs: 60_000,        // per HTTP attempt (reasoning models can take > 25 s)
@@ -34,22 +35,42 @@ export function identityMatches(reported, model) {
   return accepted.includes(norm(reported)) ? null : "model_identity_mismatch";
 }
 
-/** Map an HTTP failure to an OMNIA error code and a retry/skip decision. */
+/**
+ * Map an HTTP failure to an OMNIA error code and a retry/skip decision.
+ * V7: the provider's error text is NEVER kept (it may echo request headers, i.e. the key);
+ * only the status and the provider's short error code drive the classification.
+ */
 export function classifyError(status, body, headers) {
-  const code = String(body?.error?.code || body?.error?.type || body?.code || body?.error || "").toLowerCase();
-  const msg = typeof body?.error?.message === "string" ? body.error.message.slice(0, 200) : typeof body?.message === "string" ? body.message.slice(0, 200) : "";
+  const code = String(body?.error?.code || body?.error?.type || body?.code || (typeof body?.error === "string" ? body.error : "") || "").toLowerCase().slice(0, 80);
   const retryAfter = Number(headers?.get?.("retry-after"));
-  if (status === 401 || status === 403 || code.includes("upstream_auth")) return { code: status === 401 ? "invalid_api_key" : code.includes("upstream_auth") ? "upstream_auth_error" : "forbidden", retryable: false, skipModel: true, message: msg };
-  if (status === 402 || code.includes("upstream_billing")) return { code: status === 402 ? "insufficient_balance" : "upstream_billing_error", retryable: false, skipModel: true, message: msg };
-  if (status === 400 && code.includes("context_length")) return { code: "context_length_exceeded", retryable: false, skipModel: false, message: msg };
-  if (status === 404) return { code: "model_not_found", retryable: false, skipModel: true, message: msg };
+  if (status === 0 || (status >= 300 && status < 400)) return { code: "redirect_refused", retryable: false, skipModel: true };
+  if (status === 401 || status === 403 || code.includes("upstream_auth")) return { code: status === 401 ? "invalid_api_key" : code.includes("upstream_auth") ? "upstream_auth_error" : "forbidden", retryable: false, skipModel: true };
+  if (status === 402 || code.includes("upstream_billing")) return { code: status === 402 ? "insufficient_balance" : "upstream_billing_error", retryable: false, skipModel: true };
+  if (status === 400 && code.includes("context_length")) return { code: "context_length_exceeded", retryable: false, skipModel: false };
+  if (status === 404) return { code: "model_not_found", retryable: false, skipModel: true };
   if (status === 429) {
-    if (code.includes("budget")) return { code: code.includes("account") ? "account_budget_exceeded" : "key_budget_exceeded", retryable: false, skipModel: true, message: msg };
-    return { code: "rate_limited", retryable: true, skipModel: true, retryAfterMs: Number.isFinite(retryAfter) ? retryAfter * 1000 : null, message: msg };
+    if (code.includes("budget")) return { code: code.includes("account") ? "account_budget_exceeded" : "key_budget_exceeded", retryable: false, skipModel: true };
+    return { code: "rate_limited", retryable: true, skipModel: true, retryAfterMs: Number.isFinite(retryAfter) ? retryAfter * 1000 : null };
   }
-  if (status === 503 && code.includes("paused")) return { code: "model_paused", retryable: false, skipModel: true, message: msg };
-  if (status >= 500) return { code: "upstream_error_" + status, retryable: true, skipModel: true, message: msg };
-  return { code: "provider_rejected_" + status, retryable: false, skipModel: false, message: msg };
+  if (status === 503 && code.includes("paused")) return { code: "model_paused", retryable: false, skipModel: true };
+  if (status >= 500) return { code: "upstream_error_" + status, retryable: true, skipModel: true };
+  return { code: "provider_rejected_" + status, retryable: false, skipModel: false };
+}
+
+const originOf = (u) => { try { return new URL(u).origin; } catch { return null; } };
+/**
+ * V7: a key belongs to its provider's endpoint. A model that uses a provider's key
+ * (inherited or named explicitly) must target that provider's origin; otherwise the key
+ * would be sent to another host. Fails closed when the provider declares no endpoint.
+ */
+export function keyEndpointIssue(model, providers = []) {
+  if (!model?.apiKeySecret) return null;
+  for (const p of providers) {
+    if (!p || !p.apiKeySecret || p.apiKeySecret !== model.apiKeySecret) continue;
+    const po = originOf(p.endpoint), mo = originOf(model.endpoint);
+    if (!po || !mo || po !== mo) return "endpoint_key_mismatch";
+  }
+  return null;
 }
 
 /** Normalize usage from OpenAI-compatible bodies (incl. cached and reasoning token details). */
@@ -88,12 +109,12 @@ export function parseCompletion(data, model) {
   const usage = normalizeUsage(data?.usage);
   if (!msg) return { ok: false, code: "empty_response", usage };
   const identity = identityMatches(data.model, model);
-  if (identity) return { ok: false, code: identity, reported: typeof data.model === "string" ? data.model.slice(0, 120) : null, usage };
+  if (identity) return { ok: false, code: identity, reported: sanitizeProviderString(data.model), usage };
   const toolCalls = (Array.isArray(msg.tool_calls) ? msg.tool_calls : [])
     .filter((c) => c && (c.type === undefined || c.type === "function") && typeof c.function?.name === "string")
     .map((c, i) => ({ id: String(c.id || "call_" + i).slice(0, 64), name: c.function.name.slice(0, 64), arguments: typeof c.function.arguments === "string" ? c.function.arguments : JSON.stringify(c.function.arguments ?? {}) }));
   const reasoning = typeof msg.reasoning_content === "string" ? msg.reasoning_content : typeof msg.reasoning === "string" ? msg.reasoning : null;
-  return { ok: true, content: typeof msg.content === "string" ? msg.content : null, toolCalls, reasoning, finishReason: choice.finish_reason || null, usage, costUsd: costOf(usage, model.pricing), reportedModel: data.model || null };
+  return { ok: true, content: typeof msg.content === "string" ? msg.content : null, toolCalls, reasoning, finishReason: choice.finish_reason || null, usage, costUsd: costOf(usage, model.pricing), reportedModel: sanitizeProviderString(data.model) };
 }
 
 /** Build the provider request body (model-specific options are opt-in via registry fields). */
@@ -120,6 +141,8 @@ export async function requestModel(env, model, body, { fetchImpl = fetch, onAtte
   if (model.apiKeySecret && !key) return { ok: false, error: { code: "api_key_secret_missing", retryable: false, skipModel: true }, attempts: [] };
   // Budget Guard: last check before the request leaves the Worker (cannot be bypassed by callers).
   const provider = providerOf(model);
+  const bound = keyEndpointIssue(model, provider ? [provider] : []);
+  if (bound) { const refusal = { id: model.id, n: 0, status: bound, code: bound }; onAttempt?.(refusal); return { ok: false, error: { code: bound, retryable: false, skipModel: true }, skipModel: true, attempts: [refusal] }; }
   const promptChars = JSON.stringify(body.messages || "").length;
   const estimate = { promptTokens: Math.ceil(promptChars / 3.5), maxTokens: Number(body.max_tokens) || 0 };
   const gate = await authorize(env, model, { provider, estimate });
@@ -150,9 +173,10 @@ export async function requestModel(env, model, body, { fetchImpl = fetch, onAtte
     try {
       const headers = { "Content-Type": "application/json", "Idempotency-Key": idempotencyKey, "User-Agent": "OMNIA-brain/4" };
       if (key) headers.Authorization = "Bearer " + key;
-      const res = await fetchImpl(model.endpoint.replace(/\/+$/, "") + "/chat/completions", { method: "POST", headers, body: JSON.stringify(body), signal: ctrl.signal });
-      const traceId = res.headers?.get?.("x-unlid-trace-id") || res.headers?.get?.("x-request-id") || null;
-      if (res.ok) {
+      // V7: never follow a redirect (the request carries the key); a 3xx is a failure.
+      const res = await fetchImpl(model.endpoint.replace(/\/+$/, "") + "/chat/completions", { method: "POST", headers, body: JSON.stringify(body), signal: ctrl.signal, redirect: "manual" });
+      const traceId = sanitizeProviderString(res.headers?.get?.("x-unlid-trace-id") || res.headers?.get?.("x-request-id") || null, env, 80);
+      if (res.ok && res.type !== "opaqueredirect") {
         const attempt = { id: model.id, n: n + 1, status: res.status, latencyMs: Date.now() - started, traceId };
         attempts.push(attempt); onAttempt?.(attempt);
         if (body.stream) { clearTimeout(timer); return { ok: true, response: res, attempts, abort: () => ctrl.abort(), traceId, reservation }; }
@@ -161,8 +185,8 @@ export async function requestModel(env, model, body, { fetchImpl = fetch, onAtte
         if (!data) return { ok: false, error: { code: "invalid_json", retryable: false, skipModel: true }, attempts };
         return { ok: true, data, attempts, traceId, reservation };
       }
-      const errBody = await res.json().catch(() => null);
-      failure = classifyError(res.status, errBody, res.headers);
+      const errBody = res.type === "opaqueredirect" || (res.status >= 300 && res.status < 400) ? null : await res.json().catch(() => null);
+      failure = classifyError(res.type === "opaqueredirect" ? 0 : res.status, errBody, res.headers);
       attempts.push({ id: model.id, n: n + 1, status: res.status, code: failure.code, latencyMs: Date.now() - started, traceId });
     } catch (e) {
       failure = e.name === "AbortError" ? { code: "timeout", retryable: true, skipModel: true } : { code: "unreachable", retryable: true, skipModel: true };
@@ -191,8 +215,10 @@ export async function completeAcross(env, models, request, { fetchImpl = fetch }
     const body = buildBody(model, { ...request, stream: false });
     const r = await requestModel(env, model, body, { fetchImpl });
     attempts.push(...r.attempts);
-    if (!r.ok) { lastError = r.error; if (r.error.skipModel === false) return { ok: false, error: r.error.code, message: r.error.message, attempts }; continue; }
+    if (!r.ok) { lastError = r.error; if (r.error.skipModel === false) return { ok: false, error: r.error.code, lastError: r.error.code, attempts }; continue; }
     const parsed = parseCompletion(r.data, model);
+    if (parsed.reported) parsed.reported = sanitizeProviderString(parsed.reported, env);
+    if (parsed.reportedModel) parsed.reportedModel = sanitizeProviderString(parsed.reportedModel, env);
     // Real cost first (null = unknown, never assumed 0), then the verdict. A response from the
     // wrong model (or without identity) blocks this model durably, with whatever cost it reported.
     const actualUsd = costOf(parsed.usage, model.pricing);

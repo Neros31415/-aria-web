@@ -169,7 +169,7 @@ export async function callModel(env, { messages, tools, requested, maxTokens = 1
     messages: (model) => { const f = fitContext(messages, contextBudget(model)); dropped = f.dropped; promptTokens = f.tokens; return f.messages; },
     tools, maxTokens, temperature
   }, { fetchImpl });
-  if (!r.ok) return { ok: false, error: sel.mode === "pinned" ? "requested_model_failed" : r.error, detail: r.lastError || r.message || null, requested: sel.requested, attempts: r.attempts };
+  if (!r.ok) return { ok: false, error: sel.mode === "pinned" ? "requested_model_failed" : r.error, detail: r.lastError || null, requested: sel.requested, attempts: r.attempts };
   const p = r.parsed;
   const usage = p.usage
     ? { input: p.usage.input, output: p.usage.output, cached: p.usage.cached, reasoning: p.usage.reasoning, costUsd: p.costUsd }

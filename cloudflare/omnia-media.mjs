@@ -41,12 +41,16 @@ function validate(kind, body) {
   return null;
 }
 
+// V7: requests carry the key: a redirect is never followed (3xx = failure).
+const send = (fetchImpl, url, init, signal) => fetchImpl(url, { ...init, redirect: "manual", signal });
+const redirected = (res) => res.type === "opaqueredirect" || (res.status >= 300 && res.status < 400);
 const auth = (env, m) => (m.apiKeySecret ? { Authorization: "Bearer " + env[m.apiKeySecret] } : {});
 
-async function runAdapter(kind, env, model, body, fetchImpl) {
+async function runAdapter(kind, env, model, body, fetchImpl, signal) {
   const base = model.endpoint.replace(/\/+$/, "");
   if (kind === "image-generation") {
-    const res = await fetchImpl(base + "/images/generations", { method: "POST", headers: { "Content-Type": "application/json", ...auth(env, model) }, body: JSON.stringify({ model: model.modelId, prompt: body.prompt, size: body.size || "1024x1024", n: body.n || 1, response_format: "b64_json" }) });
+    const res = await send(fetchImpl, base + "/images/generations", { method: "POST", headers: { "Content-Type": "application/json", ...auth(env, model) }, body: JSON.stringify({ model: model.modelId, prompt: body.prompt, size: body.size || "1024x1024", n: body.n || 1, response_format: "b64_json" }) }, signal);
+    if (redirected(res)) return { ok: false, status: "redirect_refused" };
     const data = await res.json().catch(() => null);
     if (!res.ok) return { ok: false, status: res.status };
     const images = (data?.data || []).map((d) => d.b64_json ? "data:image/png;base64," + d.b64_json : null).filter(Boolean);
@@ -59,13 +63,15 @@ async function runAdapter(kind, env, model, body, fetchImpl) {
     form.append("file", new Blob([bytes], { type: mime }), "audio." + (mime.split("/")[1] || "webm"));
     form.append("model", model.modelId);
     if (body.language) form.append("language", body.language);
-    const res = await fetchImpl(base + "/audio/transcriptions", { method: "POST", headers: auth(env, model), body: form });
+    const res = await send(fetchImpl, base + "/audio/transcriptions", { method: "POST", headers: auth(env, model), body: form }, signal);
+    if (redirected(res)) return { ok: false, status: "redirect_refused" };
     const data = await res.json().catch(() => null);
     if (!res.ok) return { ok: false, status: res.status };
     return typeof data?.text === "string" ? { ok: true, result: { text: data.text } } : { ok: false, status: "empty_response" };
   }
   if (kind === "audio-tts") {
-    const res = await fetchImpl(base + "/audio/speech", { method: "POST", headers: { "Content-Type": "application/json", ...auth(env, model) }, body: JSON.stringify({ model: model.modelId, input: body.text, voice: body.voice || "default", response_format: "mp3" }) });
+    const res = await send(fetchImpl, base + "/audio/speech", { method: "POST", headers: { "Content-Type": "application/json", ...auth(env, model) }, body: JSON.stringify({ model: model.modelId, input: body.text, voice: body.voice || "default", response_format: "mp3" }) }, signal);
+    if (redirected(res)) return { ok: false, status: "redirect_refused" };
     if (!res.ok) return { ok: false, status: res.status };
     const buf = new Uint8Array(await res.arrayBuffer());
     if (!buf.length) return { ok: false, status: "empty_response" };

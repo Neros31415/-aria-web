@@ -110,7 +110,8 @@ export async function discoverModels(provider, env, { fetchImpl = fetch, timeout
   if (!a?.capabilities.discovery) return { ok: false, error: "discovery_unsupported" };
   const key = keyOf(env, provider);
   try {
-    const res = await fetchImpl(base(provider) + a.discoveryPath, { headers: key ? { Authorization: "Bearer " + key } : {}, signal: AbortSignal.timeout(timeoutMs) });
+    const res = await fetchImpl(base(provider) + a.discoveryPath, { headers: key ? { Authorization: "Bearer " + key } : {}, signal: AbortSignal.timeout(timeoutMs), redirect: "manual" });
+    if (res.type === "opaqueredirect" || (res.status >= 300 && res.status < 400)) return { ok: false, error: "redirect_refused" };
     if (!res.ok) return { ok: false, error: "http_" + res.status };
     const data = await res.json().catch(() => null);
     if (!data) return { ok: false, error: "invalid_json" };
@@ -158,8 +159,8 @@ export async function getAvailability(provider, env, { fetchImpl = fetch, live =
   } else out.connection = "unreachable";
   if (a?.capabilities.credits && a.creditsPath && keyConfigured) {
     try {
-      const res = await fetchImpl(base(provider) + a.creditsPath, { headers: { Authorization: "Bearer " + keyOf(env, provider) }, signal: AbortSignal.timeout(10_000) });
-      out.credits = res.ok ? a.parseCredits(await res.json().catch(() => null)) : { error: "http_" + res.status };
+      const res = await fetchImpl(base(provider) + a.creditsPath, { headers: { Authorization: "Bearer " + keyOf(env, provider) }, signal: AbortSignal.timeout(10_000), redirect: "manual" });
+      out.credits = res.type === "opaqueredirect" || (res.status >= 300 && res.status < 400) ? { error: "redirect_refused" } : res.ok ? a.parseCredits(await res.json().catch(() => null)) : { error: "http_" + res.status };
       if (res.ok) out.connection = "authenticated";
     } catch { out.credits = { error: "unreachable" }; }
   }

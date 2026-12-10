@@ -4,6 +4,7 @@
 import { candidates, loadRegistry, resolveSelection } from "./omnia-model-registry.mjs";
 import { settle } from "./omnia-budget.mjs";
 import { buildBody, costOf, identityMatches, normalizeUsage, requestModel } from "./omnia-provider.mjs";
+import { redactSecrets } from "./omnia-secrets.mjs";
 
 // ── Content & context ─────────────────────────────────────────────────────────
 export const MAX_IMAGES = 2;
@@ -155,7 +156,7 @@ export function streamTurn(env, { messages, mode, requested, maxTokens, temperat
   const { readable, writable } = new TransformStream();
   const writer = writable.getWriter();
   const enc = new TextEncoder();
-  const send = (e, d) => writer.write(enc.encode(sse(e, d)));
+  const send = (e, d) => writer.write(enc.encode(redactSecrets(sse(e, d), env))); // V7: scrubbed per event
   (async () => {
     const started = Date.now();
     const analysis = analyzeRequest(messages);

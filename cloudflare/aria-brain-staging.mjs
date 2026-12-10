@@ -164,6 +164,7 @@ import { describeCognitiveAgents } from "./omnia-cognitive.mjs";
 import { handleMedia, mediaCapabilities } from "./omnia-media.mjs";
 import { handleApiV1, isApiV1Route } from "./omnia-api-v1.mjs";
 import { transportFor } from "./omnia-providers.mjs";
+import { redactSecrets } from "./omnia-secrets.mjs";
 
 export default {
   async fetch(req, env) {
@@ -183,8 +184,9 @@ export default {
       headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS";
       headers["Access-Control-Allow-Headers"] = "Authorization, Content-Type, X-Omnia-Attachments";
     }
+    // V7 last line of defence: no configured secret value can leave in a JSON body.
     const json = (data, status = 200) =>
-      new Response(data === null ? null : JSON.stringify(data), { status, headers });
+      new Response(data === null ? null : redactSecrets(JSON.stringify(data), env), { status, headers });
     if (origin && !allowedOrigins.has(origin)) return json({ error: "origin_not_allowed" }, 403);
     if (req.method === "OPTIONS") return json(null, 204);
 

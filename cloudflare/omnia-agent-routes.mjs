@@ -1,4 +1,5 @@
 // OMNIA cognitive routes: POST /agent/run · POST /agent/continue · GET /agent/runs[/:id]
+import { redactSecrets } from "./omnia-secrets.mjs";
 import { AGENTS, LIMITS, drive, kvMemory, listRuns, needsSummary, newRun, persistRun, signState, summarize, SUMMARY, verifyState } from "./omnia-cognitive.mjs";
 
 const SSE = (headers) => ({ ...headers, "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-store", "X-Accel-Buffering": "no" });
@@ -85,7 +86,7 @@ export async function handleAgentRoute(req, env, url, deps) {
 
   const { readable, writable } = new TransformStream();
   const writer = writable.getWriter(), enc = new TextEncoder();
-  const emit = (event, d) => writer.write(enc.encode(`event: ${event}\ndata: ${JSON.stringify(d)}\n\n`));
+  const emit = (event, d) => writer.write(enc.encode(redactSecrets(`event: ${event}\ndata: ${JSON.stringify(d)}\n\n`, env))); // V7
   const trace = [];
   if (url.pathname === "/agent/continue" && runsKv) { try { const prior = await runsKv.get(`run:${owner}:${run.id}`, "json"); if (Array.isArray(prior?.trace)) trace.push(...prior.trace); } catch {} }
   (async () => {
