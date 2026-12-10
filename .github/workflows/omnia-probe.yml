@@ -1,11 +1,15 @@
-name: OMNIA Unlid probe (real provider, read-only)
+name: OMNIA provider probe (real provider, read-only)
 
 # Why this file exists: omnia-staging.yml is workflow_dispatch-only, and GitHub only lets
 # you dispatch a workflow whose file is on the default branch (main). main must not be
-# modified without explicit approval, so the real probe could never run.
-# This workflow runs ONLY the direct provider probe (a few short completions on Unlid):
-# no deploy, no wrangler, no secret written, no Cloudflare access. It triggers on push
-# to the dedicated probe branch, and on workflow_dispatch once this file reaches main.
+# modified without explicit approval, so this workflow runs on push to a dedicated
+# probe branch instead (and on workflow_dispatch once it reaches main).
+#
+# Budget 0 € (cycle A): every probe request goes through the Budget Guard.
+#   · openrouter : FREE_PERMANENT model, runs when the OPENROUTER_API_KEY secret exists.
+#   · unlid      : PAID — runs ONLY if the repository variable OMNIA_UNLID_PROBE_AUTHORIZED
+#                  is "true" AND OMNIA_PROBE_BUDGET_EUR is set (human spending decision).
+# No deploy, no wrangler, no secret written, no Cloudflare access.
 
 on:
   push:
@@ -13,6 +17,7 @@ on:
     paths:
       - "scripts/omnia-unlid-probe.mjs"
       - "cloudflare/omnia-provider.mjs"
+      - "cloudflare/omnia-budget.mjs"
       - ".github/workflows/omnia-probe.yml"
   workflow_dispatch:
 
@@ -20,11 +25,11 @@ permissions:
   contents: read
 
 concurrency:
-  group: omnia-unlid-probe
+  group: omnia-provider-probe
   cancel-in-progress: false
 
 jobs:
-  probe:
+  openrouter:
     runs-on: ubuntu-latest
     environment: staging
     timeout-minutes: 10
@@ -37,20 +42,45 @@ jobs:
         with: { node-version: 22 }
       - name: Secret availability (value never printed)
         env:
-          UNLID_API_KEY: ${{ secrets.UNLID_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
         run: |
-          if [ -z "$UNLID_API_KEY" ]; then
-            echo "UNLID_API_KEY: ABSENT (ni dans l'environnement staging, ni au niveau du dépôt)" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ -z "$OPENROUTER_API_KEY" ]; then
+            echo "OPENROUTER_API_KEY: ABSENT" | tee -a "$GITHUB_STEP_SUMMARY"
             exit 2
           fi
-          echo "UNLID_API_KEY: présent" | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Direct provider probe
+          echo "OPENROUTER_API_KEY: présent" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Probe OpenRouter free model (FREE_PERMANENT, budget 0)
         env:
-          UNLID_API_KEY: ${{ secrets.UNLID_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
         run: |
-          set -o pipefail
           echo '```' >> "$GITHUB_STEP_SUMMARY"
           status=0
-          node scripts/omnia-unlid-probe.mjs 2>&1 | tee -a "$GITHUB_STEP_SUMMARY" || status=$?
+          node scripts/omnia-unlid-probe.mjs --provider openrouter 2>&1 | tee -a "$GITHUB_STEP_SUMMARY" || status=$?
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          exit $status
+
+  unlid:
+    if: vars.OMNIA_UNLID_PROBE_AUTHORIZED == 'true' && vars.OMNIA_PROBE_BUDGET_EUR != ''
+    runs-on: ubuntu-latest
+    environment: staging
+    timeout-minutes: 10
+    steps:
+      - name: Refuse main
+        run: |
+          case "${GITHUB_REF_NAME}" in omnia/*) echo "ok: ${GITHUB_REF_NAME}";; *) echo "Refusé : ${GITHUB_REF_NAME}"; exit 1;; esac
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - name: Probe Unlid (PAID — human-authorized, capped by OMNIA_PROBE_BUDGET_EUR)
+        env:
+          UNLID_API_KEY: ${{ secrets.UNLID_API_KEY }}
+          OMNIA_PAID_ENDPOINTS_ENABLED: "true"
+          OMNIA_DAILY_BUDGET: ${{ vars.OMNIA_PROBE_BUDGET_EUR }}
+          OMNIA_MONTHLY_BUDGET: ${{ vars.OMNIA_PROBE_BUDGET_EUR }}
+        run: |
+          [ -n "$UNLID_API_KEY" ] || { echo "UNLID_API_KEY: ABSENT" | tee -a "$GITHUB_STEP_SUMMARY"; exit 2; }
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          status=0
+          node scripts/omnia-unlid-probe.mjs --provider unlid 2>&1 | tee -a "$GITHUB_STEP_SUMMARY" || status=$?
           echo '```' >> "$GITHUB_STEP_SUMMARY"
           exit $status
