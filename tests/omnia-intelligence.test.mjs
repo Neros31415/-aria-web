@@ -4,7 +4,7 @@ import { fitContext, normalizeContent, selectRoute, streamTurn, validateToolCall
 import worker from "../cloudflare/aria-brain-staging.mjs";
 
 const model = (over) => ({
-  classification: "abliterated", verification: { status: "verified", verifiedAt: "2026-12-09" }, access: "FREE_PERMANENT", pricing: { inputUsdPerM: 0, outputUsdPerM: 0 }, 
+  classification: "abliterated", verification: { status: "verified", verifiedAt: "2026-12-09" }, access: "FREE_PERMANENT", pricing: { inputUsdPerM: 0, outputUsdPerM: 0, checkedAt: new Date().toISOString().slice(0, 10) }, 
   endpoint: "https://p.test/v1", apiKeySecret: "OMNIA_PROVIDER_KEY_A", modalities: ["text"], retryBaseMs: 1, ...over
 });
 const envOf = (models) => ({ OMNIA_PROVIDER_KEY_A: "ka", OMNIA_MODEL_REGISTRY: JSON.stringify({ models }) });

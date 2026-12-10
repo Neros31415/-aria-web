@@ -17,7 +17,7 @@ const REGISTRY = (over = {}) => ({
     { id: "unlid", name: "Unlid", endpoint: "https://api.unlid.ai/v1", apiKeySecret: "OMNIA_PROVIDER_KEY_UNLID", access: "PAID", enabled: false }
   ],
   models: [
-    { id: "or-venice-uncensored", provider: "openrouter", modelId: OR_ID, classification: "uncensored", access: "FREE_PERMANENT", pricing: { inputUsdPerM: 0, outputUsdPerM: 0 }, modalities: ["text"], verification: { status: "verified", verifiedAt: "2026-12-10" }, requireIdentity: true, retries: 0, ...(over.model || {}) },
+    { id: "or-venice-uncensored", provider: "openrouter", modelId: OR_ID, classification: "uncensored", access: "FREE_PERMANENT", pricing: { inputUsdPerM: 0, outputUsdPerM: 0, checkedAt: new Date().toISOString().slice(0, 10) }, modalities: ["text"], verification: { status: "verified", verifiedAt: "2026-12-10" }, requireIdentity: true, retries: 0, ...(over.model || {}) },
     { id: "unlid-dsv41-flash-abl", provider: "unlid", modelId: "deepseek-v4.1-flash-abliterated", classification: "abliterated", pricing: { inputUsdPerM: 0.13, outputUsdPerM: 0.48 }, modalities: ["text"], toolCalling: true, verification: { status: "verified", verifiedAt: "2026-12-09" } }
   ]
 });

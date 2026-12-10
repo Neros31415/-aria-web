@@ -14,7 +14,8 @@ import worker from "../cloudflare/aria-brain-staging.mjs";
 beforeEach(() => resetMemoryLedger());
 
 const kv = () => { const m = new Map(); return { async get(k, t) { const v = m.get(k); return v === undefined ? null : t === "json" ? JSON.parse(v) : v; }, async put(k, v) { m.set(k, v); } }; };
-const ZERO = { inputUsdPerM: 0, outputUsdPerM: 0 };
+const TODAY = new Date().toISOString().slice(0, 10);
+const ZERO = { inputUsdPerM: 0, outputUsdPerM: 0, checkedAt: TODAY };
 const PRICED = { inputUsdPerM: 1, outputUsdPerM: 2 };
 const m = (over = {}) => ({ id: "m", modelId: "vendor/m", classification: "abliterated", verification: { status: "verified", verifiedAt: "2026-12-10" }, endpoint: "https://p.test/v1", apiKeySecret: "OMNIA_PROVIDER_KEY_A", modalities: ["text"], retryBaseMs: 1, ...over });
 const free = (over) => m({ access: "FREE_PERMANENT", pricing: ZERO, ...over });
@@ -222,4 +223,66 @@ test("provider unavailable: free model failing upstream yields an explicit error
   assert.equal(f.calls.length, 3, "1 attempt + 2 retries on the same model");
   const day = (await budgetStatus({})).today;
   assert.equal(day.requests.f, 3, "every HTTP attempt counts against free-tier quotas");
+});
+
+// ── Final audit (cycle A) — regressions for the five confirmed issues ───────────
+test("P1 · a pricing block is permanent (no TTL) and survives a restart", async () => {
+  const opts = new Map();
+  const store = kv(); const put = store.put; store.put = async (k, v, o) => { opts.set(k, o); return put(k, v, o); };
+  const env = { OMNIA_LEDGER: store };
+  const a = await authorize(env, free());
+  await settle(env, a.reservation, { actualUsd: 0.01 });
+  assert.deepEqual(opts.get("budget:blocked:m"), {}, "no expirationTtl on blocks");
+  assert.ok(opts.get("budget:day:" + new Date().toISOString().slice(0, 10)).expirationTtl > 0, "ordinary records still expire");
+  resetMemoryLedger(); // isolate lost
+  assert.equal((await authorize(env, free())).reason, "pricing_changed");
+});
+
+test("P2 · every retry of a paid call is re-authorized and budgeted; free retries count against quotas", async () => {
+  const env = { OMNIA_PROVIDER_KEY_A: "k", ...PAID_ON, OMNIA_DAILY_BUDGET: "0.25", OMNIA_LEDGER: kv() };
+  let n = 0;
+  const f = async () => { n++; return new Response("", { status: 502 }); };
+  const r = await requestModel(env, paid({ pricing: { inputUsdPerM: 0, outputUsdPerM: 1000 }, retries: 4 }), { model: "vendor/paid", messages: [], max_tokens: 100 }, { fetchImpl: f }); // 0.1 $ per attempt
+  assert.equal(n, 2, "the third attempt would exceed the daily budget: it is not sent");
+  assert.equal(r.error.reason, "daily_budget_exhausted");
+  assert.equal((await budgetStatus(env)).today.spentUsd, 0.2, "each sent attempt is accounted");
+  resetMemoryLedger();
+  let m2 = 0;
+  const r2 = await requestModel({ OMNIA_PROVIDER_KEY_A: "k" }, free({ limits: { requestsPerDay: 2 }, retries: 4 }), { model: "vendor/m", messages: [], max_tokens: 10 }, { fetchImpl: async () => { m2++; return new Response("", { status: 503 }); } });
+  assert.equal(m2, 2);
+  assert.equal(r2.error.reason, "quota_exhausted_daily");
+});
+
+test("P3 · a promotional (trial) endpoint must declare its real price; with budget 0 it stays refused", async () => {
+  const promo = { OMNIA_PROMOTIONAL_ENDPOINTS_ENABLED: "true" };
+  assert.ok(policyIssues(m({ access: "FREE_TRIAL", pricing: ZERO }), promo).includes("trial_price_undeclared"));
+  assert.equal((await authorize(promo, m({ access: "FREE_TRIAL", pricing: ZERO }))).reason, "trial_price_undeclared");
+  const priced = await authorize({ ...promo, OMNIA_LEDGER: kv() }, m({ access: "FREE_TRIAL", pricing: PRICED }), { estimate: { promptTokens: 100 } });
+  assert.equal(priced.reason, "daily_budget_exhausted", "trial credits do not bypass the 0 € budget");
+});
+
+test("P4 · a free price declaration must be dated and recent", () => {
+  const now = new Date("2026-12-10T12:00:00Z");
+  const at = (checkedAt) => policyIssues(m({ access: "FREE_PERMANENT", pricing: { inputUsdPerM: 0, outputUsdPerM: 0, ...(checkedAt ? { checkedAt } : {}) } }), {}, null, now);
+  assert.deepEqual(at(null), ["free_pricing_unchecked"]);
+  assert.deepEqual(at("2026-12-01"), []);
+  assert.deepEqual(at("2026-11-01"), ["free_pricing_stale"]);
+  assert.deepEqual(at("2027-06-01"), ["free_pricing_unchecked"], "a future date is not a check");
+  assert.deepEqual(at("hier"), ["free_pricing_unchecked"]);
+  assert.deepEqual(policyIssues(m({ access: "FREE_PERMANENT", pricing: { inputUsdPerM: 0, outputUsdPerM: 0, checkedAt: "2026-11-01" } }), { OMNIA_FREE_PRICING_MAX_AGE_DAYS: "60" }, null, now), []);
+  assert.deepEqual(policyIssues(m({ access: "FREE_PERMANENT", pricing: { inputUsdPerM: 0, outputUsdPerM: 0, checkedAt: "2026-08-01" } }), { OMNIA_FREE_PRICING_MAX_AGE_DAYS: "999" }, null, now), ["free_pricing_stale"], "max age is capped at 90 days");
+});
+
+test("P5 · restart: with OMNIA_LEDGER, spend, quotas and blocks persist; without it the status says so", async () => {
+  const store = kv();
+  const env = { ...PAID_ON, OMNIA_LEDGER: store };
+  await authorize(env, paid(), { estimate: { promptTokens: 1000 } });
+  await authorize(env, free({ id: "q", limits: { requestsPerDay: 1 } }));
+  resetMemoryLedger(); // new isolate, same KV
+  const s = await budgetStatus(env);
+  assert.equal(s.today.spentUsd, 0.001);
+  assert.equal(s.ledger.durable, true);
+  assert.ok(!s.violations.includes("ledger_not_durable"));
+  assert.equal((await authorize(env, free({ id: "q", limits: { requestsPerDay: 1 } }))).reason, "quota_exhausted_daily");
+  assert.ok((await budgetStatus({})).violations.includes("ledger_not_durable"));
 });

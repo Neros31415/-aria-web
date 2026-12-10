@@ -6,7 +6,7 @@ import worker from "../cloudflare/aria-brain-staging.mjs";
 const providerEnv = {
   OMNIA_PROVIDER_KEY_TEST: "test-key",
   OMNIA_MODEL_REGISTRY: JSON.stringify({ models: [{
-    id: "test-model", modelId: "test-model", classification: "abliterated", access: "FREE_PERMANENT", pricing: { inputUsdPerM: 0, outputUsdPerM: 0 }, 
+    id: "test-model", modelId: "test-model", classification: "abliterated", access: "FREE_PERMANENT", pricing: { inputUsdPerM: 0, outputUsdPerM: 0, checkedAt: new Date().toISOString().slice(0, 10) }, 
     verification: { status: "verified", verifiedAt: "2026-12-09" },
     endpoint: "https://provider.test/v1", apiKeySecret: "OMNIA_PROVIDER_KEY_TEST", modalities: ["text"]
   }] })

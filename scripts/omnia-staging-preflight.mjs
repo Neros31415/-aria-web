@@ -3,6 +3,7 @@
 //   · drop a binding that the live staging Worker currently has
 //   · contain a placeholder ID or a secret-looking value
 //   · route to a non-compliant model
+//   · lack a durable spend/quota ledger (KV binding OMNIA_LEDGER)
 //   · relax the 0 € budget policy (budgets, paid / promotional / unknown-price endpoints, auto top-up, simulation)
 // Usage: CLOUDFLARE_API_TOKEN=… CLOUDFLARE_ACCOUNT_ID=… node scripts/omnia-staging-preflight.mjs
 import { readFileSync } from "node:fs";
@@ -15,7 +16,10 @@ export function checkConfig(cfg, liveBindings = null) {
   const errors = [];
   if (cfg.name !== "aria-brain-staging") errors.push("le nom du Worker doit être aria-brain-staging");
   const text = JSON.stringify(cfg);
-  if (/REPLACE_WITH/.test(text)) errors.push("identifiant à remplacer encore présent (OMNIA_RUNS)");
+  const placeholders = (cfg.kv_namespaces || []).filter((b) => /REPLACE_WITH/.test(String(b.id))).map((b) => b.binding);
+  if (placeholders.length || /REPLACE_WITH/.test(text)) errors.push(`identifiant à remplacer encore présent (${placeholders.join(", ") || "?"})`);
+  // Without a durable ledger, free-tier quotas and pricing blocks are lost when the Worker restarts.
+  if (!(cfg.kv_namespaces || []).some((b) => b.binding === "OMNIA_LEDGER")) errors.push("binding KV OMNIA_LEDGER absent : quotas et blocages tarifaires non persistants");
   if (/ul-[A-Za-z0-9]{8,}|sk-[A-Za-z0-9]{8,}/.test(text)) errors.push("valeur ressemblant à une clé API dans la config");
   const declared = new Set([
     ...(cfg.kv_namespaces || []).map((b) => b.binding), ...(cfg.d1_databases || []).map((b) => b.binding),

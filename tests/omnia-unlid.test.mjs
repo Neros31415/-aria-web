@@ -345,14 +345,52 @@ test("probe: Unlid (PAID) is blocked by the Budget Guard without an explicit opt
 });
 
 test("probe: OpenRouter free target runs without any budget opt-in; tool calling not declared → INFO, not FAIL", async () => {
-  handler = realisticUnlid; // same OpenAI-compatible wire format, mocked
+  // same OpenAI-compatible wire format, mocked; the catalog publishes an OpenRouter-style zero price
+  handler = (e, res) => e.path === "/v1/models" ? reply(res, { data: [{ id: MODEL_ID, pricing: { prompt: "0", completion: "0", request: "0" } }] }) : realisticUnlid(e, res);
   const lines = [];
   const out = await probe({ provider: "openrouter", baseUrl: base + "/v1", key: KEY, modelId: MODEL_ID, log: (l) => lines.push(l), timeoutMs: 2000 });
   assert.equal(out.ok, true, lines.join("\n"));
   const tool = out.results.find((r) => r.name === "native tool_call emitted");
   assert.deepEqual({ ok: tool.ok, blocking: tool.blocking }, { ok: false, blocking: false });
   assert.ok(requests.length > 0);
+  assert.ok(out.results.find((r) => r.name === "free price confirmed by provider catalog").ok);
   assert.doesNotMatch(lines.join("\n"), new RegExp(KEY));
+});
+
+test("probe: a 'free' target whose catalog shows a price (or no price) is blocked before any inference", async () => {
+  for (const pricing of [{ prompt: "0.0000002", completion: "0.0000009" }, undefined, { prompt: "0", completion: "0", image: "0.001" }]) {
+    requests = [];
+    handler = (e, res) => e.path === "/v1/models" ? reply(res, { data: [{ id: MODEL_ID, ...(pricing ? { pricing } : {}) }] }) : realisticUnlid(e, res);
+    const out = await probe({ provider: "openrouter", baseUrl: base + "/v1", key: KEY, modelId: MODEL_ID, log: () => {}, timeoutMs: 2000 });
+    assert.deepEqual({ blocked: out.blocked, reason: out.reason }, { blocked: true, reason: "free_pricing_unconfirmed" }, JSON.stringify(pricing));
+    assert.deepEqual(requests.map((r) => r.path), ["/v1/models"], "only the (free) catalog was read; no completion sent");
+  }
+});
+
+test("probe --single (cycle B): one catalog read + exactly ONE inference request, no retry; cost must be reported as 0", async () => {
+  const freeCatalog = (e, res) => { if (e.path !== "/v1/models") return false; reply(res, { data: [{ id: MODEL_ID, pricing: { prompt: "0", completion: "0" } }] }); return true; };
+  handler = (e, res) => freeCatalog(e, res) || reply(res, completion("OK", { usage: { prompt_tokens: 9, completion_tokens: 1, cost: 0 } }));
+  const lines = [];
+  const out = await probe({ provider: "openrouter", single: true, baseUrl: base + "/v1", key: KEY, modelId: MODEL_ID, log: (l) => lines.push(l), timeoutMs: 2000 });
+  assert.equal(out.ok, true, lines.join("\n"));
+  assert.deepEqual(requests.map((r) => r.path), ["/v1/models", "/v1/chat/completions"]);
+  assert.equal(requests[1].body.stream, false);
+  assert.equal(requests[1].body.max_tokens, 16);
+  assert.equal(requests[1].body.tools, undefined);
+  // a failing provider is NOT retried in single mode
+  requests = [];
+  handler = (e, res) => freeCatalog(e, res) || reply(res, { error: { message: "busy" } }, 503);
+  const failed = await probe({ provider: "openrouter", single: true, baseUrl: base + "/v1", key: KEY, modelId: MODEL_ID, log: () => {}, timeoutMs: 2000 });
+  assert.equal(failed.ok, false);
+  assert.equal(requests.filter((r) => r.path === "/v1/chat/completions").length, 1);
+  // a non-zero or missing reported cost fails the probe
+  for (const usage of [{ prompt_tokens: 9, completion_tokens: 1, cost: 0.00002 }, { prompt_tokens: 9, completion_tokens: 1 }]) {
+    requests = [];
+    handler = (e, res) => freeCatalog(e, res) || reply(res, completion("OK", { usage }));
+    const r = await probe({ provider: "openrouter", single: true, baseUrl: base + "/v1", key: KEY, modelId: MODEL_ID, log: () => {}, timeoutMs: 2000 });
+    assert.equal(r.ok, false, JSON.stringify(usage));
+    assert.equal(r.results.find((x) => x.name === "reported cost is exactly 0").ok, false);
+  }
 });
 
 test("smoke script passes against the Worker wired to the mock provider (staging rehearsal)", async () => {
@@ -373,12 +411,13 @@ test("staging config: preflight refuses placeholders, dropped bindings, keys and
   const cfg = JSON.parse(readFileSync(new URL("../wrangler.omnia-staging.json", import.meta.url), "utf8"));
   const live = [{ name: "ARIA_USERS", type: "kv_namespace" }, { name: "ARIA_MEMORY", type: "kv_namespace" }, { name: "ARIA_AUTHZ_DB", type: "d1" }, { name: "AI", type: "ai" }, { name: "ARIA_AUTH_MODE", type: "plain_text" }, { name: "OPENAI_API_KEY", type: "secret_text" }, { name: "ARIA_ACCESS_TOKEN", type: "secret_text" }];
   const shipped = checkConfig(cfg, live);
-  assert.deepEqual(shipped.errors, ["identifiant à remplacer encore présent (OMNIA_RUNS)"], "only the KV id to create is missing");
+  assert.deepEqual(shipped.errors, ["identifiant à remplacer encore présent (OMNIA_RUNS, OMNIA_LEDGER)"], "only the KV ids to create are missing");
   assert.match(shipped.notes[0], /unlid-dsv41-flash-abl: non routable \(.*not_verified/);
   assert.match(shipped.notes[0], /provider_disabled/, "Unlid is disabled by default (cycle A)");
   assert.match(shipped.notes[0], /paid_endpoints_disabled/);
-  assert.match(shipped.notes[1], /or-venice-uncensored: non routable \(not_verified\)/, "OpenRouter model is declared but awaits a real probe");
-  const ready = JSON.parse(JSON.stringify(cfg)); ready.kv_namespaces[2].id = "0123456789abcdef0123456789abcdef";
+  assert.match(shipped.notes[1], /or-venice-uncensored: non routable \(not_verified[,)]/, "OpenRouter model is declared but awaits a real probe");
+  const ready = JSON.parse(JSON.stringify(cfg));
+  for (const b of ready.kv_namespaces) if (/REPLACE_WITH/.test(b.id)) b.id = "0123456789abcdef0123456789abcdef";
   assert.equal(checkConfig(ready, live).ok, true);
   assert.match(checkConfig(ready, [...live, { name: "SUPABASE_URL", type: "plain_text" }]).errors[0], /SUPABASE_URL/);
   assert.match(checkConfig({ ...ready, name: "aria-brain" }, live).errors[0], /aria-brain-staging/);
@@ -395,6 +434,8 @@ test("staging config: preflight refuses placeholders, dropped bindings, keys and
     const relaxed = JSON.parse(JSON.stringify(ready)); relaxed.vars[k] = bad;
     assert.match(checkConfig(relaxed, live).errors.join(), new RegExp(k), k);
   }
+  const noLedger = JSON.parse(JSON.stringify(ready)); noLedger.kv_namespaces = noLedger.kv_namespaces.filter((b) => b.binding !== "OMNIA_LEDGER");
+  assert.match(checkConfig(noLedger, live).errors.join(), /OMNIA_LEDGER absent/, "a durable ledger is mandatory for deployment");
   const sim = JSON.parse(JSON.stringify(ready)); sim.vars.OMNIA_SIMULATION = "true";
   assert.match(checkConfig(sim, live).errors.join(), /OMNIA_SIMULATION/);
   const paidRoutable = JSON.parse(JSON.stringify(ready)); const r2 = JSON.parse(paidRoutable.vars.OMNIA_MODEL_REGISTRY);

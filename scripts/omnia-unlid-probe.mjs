@@ -10,6 +10,8 @@
 //   OPENROUTER_API_KEY=… node scripts/omnia-unlid-probe.mjs --provider openrouter      (FREE_PERMANENT, no spend)
 //   UNLID_API_KEY=ul-… OMNIA_PAID_ENDPOINTS_ENABLED=true OMNIA_DAILY_BUDGET=0.05 OMNIA_MONTHLY_BUDGET=0.05 \
 //     node scripts/omnia-unlid-probe.mjs --provider unlid                              (PAID: refused unless a human opts in)
+//   OPENROUTER_API_KEY=… node scripts/omnia-unlid-probe.mjs --provider openrouter --single
+//     (cycle B: 1 catalog read + exactly ONE inference request, no retry, reported cost must be 0)
 // Every request goes through the Budget Guard. Never prints the key.
 // Exit code 0 only if every blocking check passes; 3 when the Budget Guard refuses the provider.
 import { completeAcross, identityMatches } from "../cloudflare/omnia-provider.mjs";
@@ -25,30 +27,49 @@ export const budgetEnvFrom = (source) => Object.fromEntries(BUDGET_VARS.filter((
 // Run-scoped ledger: the daily/monthly caps apply to this probe run.
 const runLedger = () => { const m = new Map(); return { async get(k, t) { const v = m.get(k); return v === undefined ? null : t === "json" ? JSON.parse(v) : v; }, async put(k, v) { m.set(k, v); } }; };
 
-export async function probe({ baseUrl, key, modelId, provider = "unlid", access, pricing, toolCalling, budgetEnv = {}, fetchImpl = fetch, timeoutMs = 90_000, log = console.log }) {
+export async function probe({ baseUrl, key, modelId, provider = "unlid", access, pricing, toolCalling, single = false, budgetEnv = {}, fetchImpl = fetch, timeoutMs = 90_000, log = console.log }) {
   const target = PROBE_TARGETS[provider] || {};
   // provider must match the staging registry so identity rules are identical to production code paths
   const model = { id: "probe-" + provider, provider, modelId: modelId || target.modelId, endpoint: baseUrl || target.baseUrl, apiKeySecret: "K", toolCalling: toolCalling ?? target.toolCalling ?? true, requireIdentity: true, timeoutMs, retries: 1, access: access || target.access || "UNKNOWN", pricing: pricing || target.pricing };
   modelId = model.modelId; baseUrl = model.endpoint;
   const env = { K: key, OMNIA_LEDGER: runLedger(), ...budgetEnv };
   const results = [];
-  // 0. Budget Guard: nothing is sent to the provider if the class/budget refuses it.
-  const gate0 = await authorize(env, model, { estimate: { promptTokens: 200, maxTokens: 120 } });
-  if (!gate0.ok) {
-    log(`BLOCKED  budget guard — ${gate0.reason} (access=${model.access}); aucune requête envoyée au fournisseur`);
-    return { ok: false, blocked: true, reason: gate0.reason, results };
-  }
   const check = (name, ok, detail, { blocking = true } = {}) => {
     results.push({ name, ok, detail, blocking });
     log(`${ok ? "PASS" : blocking ? "FAIL" : "INFO"}  ${name}${detail ? " — " + detail : ""}`);
   };
-  // 1. catalog
+  const blocked = (reason) => { log(`BLOCKED  budget guard — ${reason} (access=${model.access}); aucune requête d'inférence envoyée`); return { ok: false, blocked: true, reason, results }; };
+  const guard = () => authorize(env, model, { estimate: { promptTokens: 200, maxTokens: 120 } });
+  // 0. PAID / other classes: the Budget Guard decides before ANY request (zero request when refused).
+  const free = model.access === "FREE_PERMANENT";
+  if (!free) { const g = await guard(); if (!g.ok) return blocked(g.reason); }
+  // 1. catalog (metadata only, never billed). For a free target, the zero price must be confirmed
+  //    by the provider's own catalog: the registry declaration alone is not trusted.
   try {
     const r = await fetchImpl(baseUrl.replace(/\/+$/, "") + "/models", { headers: { Authorization: "Bearer " + key } });
     const data = await r.json().catch(() => null);
     const entry = data?.data?.find?.((m) => m.id === modelId);
     check("catalog lists model", r.ok && !!entry, r.ok ? (entry ? `supports_tools=${entry.supports_tools ?? "?"} available=${entry.available ?? "?"} context=${entry.context_length ?? "?"}` : "absent du catalogue") : "HTTP " + r.status);
-  } catch (e) { check("catalog lists model", false, e.message); }
+    if (free) {
+      const p = entry?.pricing || {};
+      const zero = ["prompt", "completion"].every((k) => p[k] !== undefined && p[k] !== null && Number(p[k]) === 0) && Object.values(p).every((v) => Number(v) === 0 || v === null || v === undefined);
+      check("free price confirmed by provider catalog", zero, entry ? `pricing=${JSON.stringify(p).slice(0, 160)}` : "modèle absent");
+      if (!zero) return blocked("free_pricing_unconfirmed");
+      model.pricing = { inputUsdPerM: 0, outputUsdPerM: 0, checkedAt: new Date().toISOString().slice(0, 10) };
+    }
+  } catch (e) { check("catalog lists model", false, e.message); if (free) return blocked("free_pricing_unconfirmed"); }
+  if (free) { const g = await guard(); if (!g.ok) return blocked(g.reason); }
+  if (single) {
+    // Exactly one inference request: no retry, tiny output, strict identity, reported cost must be 0.
+    model.retries = 0;
+    const one = await completeAcross(env, [model], { messages: [{ role: "user", content: "Réponds uniquement : OK" }], maxTokens: 16, temperature: 0 }, { fetchImpl });
+    check("single completion + strict identity", one.ok && typeof one.parsed.content === "string" && one.parsed.content.trim().length > 0, one.ok ? `model=${one.parsed.reportedModel} trace=${one.traceId} content=${JSON.stringify((one.parsed.content || "").slice(0, 40))}` : `${one.lastError || one.error}`);
+    const u = one.ok ? one.parsed.usage : null;
+    const reported = u?.reportedCostUsd;
+    check("reported cost is exactly 0", reported === 0, u ? `in=${u.input} out=${u.output} cost=${reported ?? "non renvoyé"}` : "pas d'usage");
+    check("usage reported", !!u && u.input > 0, u ? `in=${u.input} out=${u.output}` : "absent");
+    return { ok: results.every((r) => r.ok || !r.blocking), results, single: true };
+  }
   // 2. identity
   const a = await completeAcross(env, [model], { messages: [{ role: "user", content: "Réponds uniquement : OK" }], maxTokens: 50, temperature: 0 }, { fetchImpl });
   check("completion + strict identity", a.ok, a.ok ? `model=${a.parsed.reportedModel} trace=${a.traceId}` : `${a.lastError || a.error}`);
@@ -115,6 +136,8 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   if (!target) { console.error("fournisseur inconnu : " + provider); process.exit(2); }
   const key = process.env[target.keyEnv];
   if (!key) { console.error(target.keyEnv + " manquant"); process.exit(2); }
-  const out = await probe({ provider, baseUrl: arg("--base", target.baseUrl), key, modelId: arg("--model", target.modelId), budgetEnv: budgetEnvFrom(process.env) });
+  const single = process.argv.includes("--single");
+  if (single && target.access !== "FREE_PERMANENT") { console.error("--single est réservé aux cibles gratuites"); process.exit(2); }
+  const out = await probe({ provider, single, baseUrl: arg("--base", target.baseUrl), key, modelId: arg("--model", target.modelId), budgetEnv: budgetEnvFrom(process.env) });
   process.exit(out.blocked ? 3 : out.ok ? 0 : 1);
 }

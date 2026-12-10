@@ -16,6 +16,10 @@
     {
       "binding": "OMNIA_RUNS",
       "id": "REPLACE_WITH_OMNIA_RUNS_STAGING_ID"
+    },
+    {
+      "binding": "OMNIA_LEDGER",
+      "id": "REPLACE_WITH_OMNIA_LEDGER_STAGING_ID"
     }
   ],
   "d1_databases": [

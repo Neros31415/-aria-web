@@ -7,7 +7,7 @@ const TEST_REGISTRY = JSON.stringify({
   defaults: { text: "test-model" },
   models: [{
     id: "test-model", name: "Test abliterated model", modelId: "test-model",
-    classification: "abliterated", verification: { status: "verified", verifiedAt: "2026-12-09" }, access: "FREE_PERMANENT", pricing: { inputUsdPerM: 0, outputUsdPerM: 0 }, 
+    classification: "abliterated", verification: { status: "verified", verifiedAt: "2026-12-09" }, access: "FREE_PERMANENT", pricing: { inputUsdPerM: 0, outputUsdPerM: 0, checkedAt: new Date().toISOString().slice(0, 10) }, 
     endpoint: "https://provider.test/v1", apiKeySecret: "OMNIA_PROVIDER_KEY_TEST", modalities: ["text"]
   }]
 });

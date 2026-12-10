@@ -13,7 +13,7 @@
 // labelled, and status never reports a real connection.
 import { loadRegistry, validateProvider, PROVIDER_ADAPTERS, providerOf, complianceIssues } from "./omnia-model-registry.mjs";
 import { identityMatches, completeAcross, requestModel, buildBody } from "./omnia-provider.mjs";
-import { accessOf, policyIssues } from "./omnia-budget.mjs";
+import { accessOf } from "./omnia-budget.mjs";
 
 const ADAPTERS = new Map();
 
@@ -145,9 +145,10 @@ export async function getAvailability(provider, env, { fetchImpl = fetch, live =
   const out = {
     id: provider.id, enabled: provider.enabled, access: provider.access, keyConfigured,
     connection: simulation ? "simulated" : !provider.enabled ? "disabled" : keyConfigured ? "configured_not_tested" : "not_configured",
-    budgetAllowed: provider.enabled && policyIssues({ endpoint: provider.endpoint, access: provider.access, pricing: { inputUsdPerM: 0, outputUsdPerM: 0 } }, env, provider).length === 0,
     routableModels: models.filter((m) => complianceIssues(m, env, Array.isArray(m.modalities) && !m.modalities.includes("text") ? m.modalities[0] : "text").length === 0).map((m) => m.id)
   };
+  // Budget-wise usable = at least one of its models passes registry + Budget Guard policy.
+  out.budgetAllowed = provider.enabled && out.routableModels.length > 0;
   if (!live || simulation || !provider.enabled) return out;
   const disc = await discoverModels(provider, env, { fetchImpl });
   out.discovery = disc.ok ? { ok: true, count: disc.models.length } : disc;

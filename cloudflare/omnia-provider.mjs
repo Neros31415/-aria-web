@@ -6,7 +6,7 @@
 // reasoning parsing, usage + cost accounting. It never chooses a model: callers
 // pass registry candidates, which are compliant by construction.
 
-import { authorize, countRetry, settle, providerOf } from "./omnia-budget.mjs";
+import { authorize, settle, providerOf } from "./omnia-budget.mjs";
 
 export const PROVIDER_DEFAULTS = Object.freeze({
   timeoutMs: 60_000,        // per HTTP attempt (reasoning models can take > 25 s)
@@ -114,7 +114,8 @@ export async function requestModel(env, model, body, { fetchImpl = fetch, onAtte
   // Budget Guard: last check before the request leaves the Worker (cannot be bypassed by callers).
   const provider = providerOf(model);
   const promptChars = JSON.stringify(body.messages || "").length;
-  const gate = await authorize(env, model, { provider, estimate: { promptTokens: Math.ceil(promptChars / 3.5), maxTokens: Number(body.max_tokens) || 0 } });
+  const estimate = { promptTokens: Math.ceil(promptChars / 3.5), maxTokens: Number(body.max_tokens) || 0 };
+  const gate = await authorize(env, model, { provider, estimate });
   if (!gate.ok) {
     const refusal = { id: model.id, n: 0, status: "budget_refused", code: gate.reason };
     onAttempt?.(refusal);
@@ -125,7 +126,15 @@ export async function requestModel(env, model, body, { fetchImpl = fetch, onAtte
   const attempts = [];
   const maxAttempts = 1 + Math.max(0, Math.min(4, cfg(model, "retries")));
   for (let n = 0; n < maxAttempts; n++) {
-    if (n > 0) await countRetry(env, model, { provider });
+    // Each retry is a new billable / quota-counted request: it is authorized like the first one.
+    if (n > 0) {
+      const again = await authorize(env, model, { provider, estimate });
+      if (!again.ok) {
+        const refusal = { id: model.id, n: n + 1, status: "budget_refused", code: again.reason };
+        attempts.push(refusal); onAttempt?.(refusal);
+        return { ok: false, error: { code: "budget_refused", reason: again.reason, retryable: false, skipModel: true }, skipModel: true, attempts, budget: { reason: again.reason, access: again.access } };
+      }
+    }
     const ctrl = new AbortController();
     const timeoutMs = cfg(model, "timeoutMs");
     const timer = setTimeout(() => ctrl.abort(), timeoutMs);

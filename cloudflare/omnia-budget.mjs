@@ -6,9 +6,11 @@
 //   OMNIA_PROMOTIONAL_ENDPOINTS_ENABLED=false
 //
 // Access classes (per provider and per model, model wins):
-//   FREE_PERMANENT  allowed while its quotas last; pricing MUST be declared and all zero
+//   FREE_PERMANENT  allowed while its quotas last; pricing MUST be declared, all zero, and
+//                   re-checked recently (pricing.checkedAt ≤ OMNIA_FREE_PRICING_MAX_AGE_DAYS, default 30)
 //   LOCAL           allowed only for loopback endpoints (no infrastructure cost for OMNIA)
-//   FREE_TRIAL      promotional credits: refused unless explicitly enabled
+//   FREE_TRIAL      promotional credits: refused unless explicitly enabled; must declare the real
+//                   (post-trial) price, so the call is still charged against the budget
 //   PAID            refused unless paid endpoints are enabled AND a non-zero budget exists
 //   UNKNOWN         always refused (missing / unverifiable price is never "free")
 // Freeness is never inferred from a model name (":free" suffixes are ignored).
@@ -74,7 +76,17 @@ const isLoopback = (endpoint) => { try { return LOOPBACK.has(new URL(endpoint).h
  * Static policy issues for a model (no I/O). Empty = the class itself allows the call.
  * Used by the registry (routability) and by authorize() (last line before the network).
  */
-export function policyIssues(model, env, provider) {
+const DAY_MS = 86_400_000;
+function freePricingAgeIssue(pricing, env, now) {
+  const raw = Number(env?.OMNIA_FREE_PRICING_MAX_AGE_DAYS);
+  const maxDays = Number.isFinite(raw) && raw >= 1 ? Math.min(raw, 90) : 30;
+  const checked = typeof pricing?.checkedAt === "string" && /^\d{4}-\d{2}-\d{2}$/.test(pricing.checkedAt) ? Date.parse(pricing.checkedAt + "T00:00:00Z") : NaN;
+  if (!Number.isFinite(checked)) return "free_pricing_unchecked";
+  if (checked > now.getTime() + DAY_MS) return "free_pricing_unchecked"; // a date in the future is not a check
+  return now.getTime() - checked > maxDays * DAY_MS ? "free_pricing_stale" : null;
+}
+
+export function policyIssues(model, env, provider, now = new Date()) {
   const cfg = budgetConfig(env);
   const access = accessOf(model, provider);
   const issues = [];
@@ -85,8 +97,12 @@ export function policyIssues(model, env, provider) {
     const values = pricingNumbers(model.pricing);
     if (!values) issues.push("free_pricing_undeclared");
     else if (values.some((v) => v !== 0)) issues.push("free_pricing_inconsistent");
+    else { const age = freePricingAgeIssue(model.pricing, env, now); if (age) issues.push(age); }
   } else if (access === "FREE_TRIAL") {
     if (!cfg.promotionalEnabled) issues.push("promotional_endpoints_disabled");
+    // Trial credits are temporary: the real price must be declared so the budget still applies.
+    const tv = pricingNumbers(model.pricing);
+    if (!tv || tv.every((v) => v === 0)) issues.push("trial_price_undeclared");
     if (cfg.autoTopup) issues.push("auto_topup_forbidden");
   } else if (access === "PAID") {
     if (!cfg.paidEnabled) issues.push("paid_endpoints_disabled");
@@ -126,7 +142,8 @@ export function resetMemoryLedger() { memoryStore.clear(); minuteCounts.clear();
 
 function ledgerFor(env) {
   const kv = env?.OMNIA_LEDGER;
-  if (kv && typeof kv.get === "function" && typeof kv.put === "function") return { durable: true, get: (k) => kv.get(k, "json"), put: (k, v) => kv.put(k, JSON.stringify(v), { expirationTtl: 40 * 86400 }) };
+  // Ledger records expire after 40 days, except pricing blocks: those stay until a human removes them.
+  if (kv && typeof kv.get === "function" && typeof kv.put === "function") return { durable: true, get: (k) => kv.get(k, "json"), put: (k, v) => kv.put(k, JSON.stringify(v), k.startsWith("budget:blocked:") ? {} : { expirationTtl: 40 * 86400 }) };
   return memoryLedger;
 }
 
@@ -158,7 +175,7 @@ export async function authorize(env, model, { provider, estimate = {}, now = new
   return serialize(async () => {
     try {
       const deny = async (reason, extra = {}) => { await log(ledger, now, { decision: "deny", reason, access, ...scope, ...extra }); return { ok: false, reason, access, ...extra }; };
-      const issues = policyIssues(model, env, provider);
+      const issues = policyIssues(model, env, provider, now);
       if (issues.length) return deny(issues[0], { issues });
       const blocked = await ledger.get("budget:blocked:" + model.id);
       if (blocked?.reason) return deny("pricing_changed", { detail: blocked.reason });
@@ -198,19 +215,6 @@ export async function authorize(env, model, { provider, estimate = {}, now = new
     } catch {
       return { ok: false, reason: "budget_guard_error", access };
     }
-  });
-}
-
-/** Count an extra HTTP attempt (retries) against free-tier quotas. */
-export async function countRetry(env, model, { provider, now = new Date() } = {}) {
-  const ledger = ledgerFor(env);
-  const scope = scopeOf(model, provider);
-  return serialize(async () => {
-    const key = "budget:day:" + dayKey(now);
-    const rec = (await ledger.get(key)) || { spentUsd: 0, requests: {}, providers: {} };
-    rec.requests[scope.model] = (rec.requests[scope.model] || 0) + 1;
-    if (scope.provider) rec.providers[scope.provider] = (rec.providers[scope.provider] || 0) + 1;
-    await ledger.put(key, rec);
   });
 }
 
@@ -256,7 +260,7 @@ export async function budgetStatus(env, { now = new Date() } = {}) {
       paidEndpointsEnabled: cfg.paidEnabled, unknownPriceAllowed: false, promotionalEndpointsEnabled: cfg.promotionalEnabled,
       eurPerUsd: cfg.eurPerUsd, allowedByDefault: ["FREE_PERMANENT", "LOCAL"]
     },
-    violations: cfg.violations,
+    violations: ledger.durable ? cfg.violations : [...cfg.violations, "ledger_not_durable"],
     ledger: { durable: ledger.durable },
     today: { date: dayKey(now), spentUsd: day.spentUsd, requests: day.requests, providers: day.providers },
     month: { month: monthKey(now), spentUsd: month.spentUsd },
