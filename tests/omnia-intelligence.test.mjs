@@ -1,7 +1,10 @@
-import test from "node:test";
+import test, { beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { fitContext, normalizeContent, selectRoute, streamTurn, validateToolCall, describeAgents } from "../cloudflare/omnia-intelligence.mjs";
 import worker from "../cloudflare/aria-brain-staging.mjs";
+import { resetMemoryLedger } from "../cloudflare/omnia-budget.mjs";
+// Fail-closed locks are per isolate (V2): each test is a fresh deployment.
+beforeEach(() => resetMemoryLedger());
 
 const model = (over) => ({
   classification: "abliterated", verification: { status: "verified", verifiedAt: "2026-12-09" }, access: "FREE_PERMANENT", pricing: { inputUsdPerM: 0, outputUsdPerM: 0, checkedAt: new Date().toISOString().slice(0, 10) }, 
@@ -20,7 +23,7 @@ test("streams text deltas with route metadata and usage", async () => {
   const env = envOf([model({ id: "a", modelId: "qwen-abl" })]);
   const events = await collect(streamTurn(env, {
     messages: [{ role: "system", content: "s" }, { role: "user", content: "Bonjour" }],
-    fetchImpl: async () => sseBody([{ model: "qwen-abl", choices: [{ delta: { content: "Bon" } }] }, { choices: [{ delta: { content: "jour" }, finish_reason: "stop" }] }, { choices: [], usage: { prompt_tokens: 5, completion_tokens: 2 } }])
+    fetchImpl: async () => sseBody([{ model: "qwen-abl", choices: [{ delta: { content: "Bon" } }] }, { model: "qwen-abl", choices: [{ delta: { content: "jour" }, finish_reason: "stop" }] }, { model: "qwen-abl", choices: [], usage: { prompt_tokens: 5, completion_tokens: 2 } }])
   }));
   assert.deepEqual(events.map((e) => e.event), ["route", "delta", "delta", "done"]);
   assert.equal(events[0].data.model.id, "a");
@@ -52,7 +55,7 @@ test("client tool calls are validated and forwarded; tool definitions only sent 
     messages: [{ role: "system", content: "s" }, { role: "user", content: "isole la sélection" }],
     fetchImpl: async (_u, init) => { sentTools = JSON.parse(init.body).tools; return sseBody([
       { model: "ma", choices: [{ delta: { tool_calls: [{ index: 0, id: "c1", function: { name: "map_isolate", arguments: "" } }] } }] },
-      { choices: [{ delta: { tool_calls: [{ index: 0, function: { name: "_selection", arguments: "{}" } }] }, finish_reason: "tool_calls" }] }
+      { model: "ma", choices: [{ delta: { tool_calls: [{ index: 0, function: { name: "_selection", arguments: "{}" } }] }, finish_reason: "tool_calls" }] }
     ]); }
   }));
   assert.ok(sentTools.some((t) => t.function.name === "map_isolate_selection"));

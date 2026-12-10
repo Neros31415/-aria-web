@@ -7,6 +7,7 @@ import { candidates, resolveSelection } from "./omnia-model-registry.mjs";
 import { authorize, settle, providerOf } from "./omnia-budget.mjs";
 
 const MAX_AUDIO_DATA_URL = 8_000_000;
+const MEDIA_TIMEOUT_MS = 60_000;
 const AUDIO_URL = /^data:audio\/(webm|ogg|mp4|mpeg|wav|x-wav|aac|m4a);base64,[A-Za-z0-9+/=]+$/;
 
 export const MEDIA_KINDS = Object.freeze({
@@ -99,7 +100,14 @@ export async function handleMedia(kind, body, env, { fetchImpl = fetch, journal,
       // Budget Guard right before the provider call.
       const gate = await authorize(env, model, { provider: providerOf(model), estimate: { images: kind === "image-generation" ? body.n || 1 : 0, promptTokens: Math.ceil(String(body.prompt || body.text || "").length / 3.5) } });
       if (!gate.ok) { attempts.push({ id: model.id, status: "budget_refused", code: gate.reason }); if (sel.mode === "pinned") break; continue; }
-      const r = await runAdapter(kind, env, model, body, fetchImpl);
+      // V5: every media call is bounded (model.timeoutMs, default 60 s) and aborted at the deadline,
+      // body download included; a timed-out call is settled with an unknown cost.
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), Number.isFinite(model.timeoutMs) ? model.timeoutMs : MEDIA_TIMEOUT_MS);
+      let r;
+      try { r = await runAdapter(kind, env, model, body, fetchImpl, ctrl.signal); }
+      catch (e) { r = { ok: false, status: e?.name === "AbortError" || ctrl.signal.aborted ? "timeout" : "unreachable" }; }
+      finally { clearTimeout(timer); }
       attempts.push({ id: model.id, status: r.ok ? 200 : r.status });
       await settle(env, gate.reservation, { actualUsd: r.ok ? gate.reservation.estimateUsd : null });
       if (r.ok) {

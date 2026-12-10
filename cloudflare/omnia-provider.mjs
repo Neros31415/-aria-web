@@ -19,9 +19,13 @@ export const PROVIDER_DEFAULTS = Object.freeze({
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const cfg = (model, key) => (Number.isFinite(model?.[key]) ? model[key] : PROVIDER_DEFAULTS[key]);
 
-/** Strict identity: exact id (case-insensitive, optional "provider/" prefix) or an explicitly accepted alias. */
+/**
+ * Strict identity: exact id (case-insensitive, optional "provider/" prefix) or an explicitly accepted alias.
+ * V5: a missing identity is rejected by default (fail closed); `requireIdentity: false` on a model is
+ * the only, explicit, opt-out (a response is then accepted without identity, never with a wrong one).
+ */
 export function identityMatches(reported, model) {
-  if (typeof reported !== "string" || !reported) return model.requireIdentity === true ? "model_identity_missing" : null;
+  if (typeof reported !== "string" || !reported) return model.requireIdentity === false ? null : "model_identity_missing";
   const providerPrefix = typeof model.provider === "string" && model.provider.trim()
     ? model.provider.trim().toLowerCase() + "/"
     : null;
