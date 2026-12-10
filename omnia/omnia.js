@@ -281,7 +281,9 @@ async function ask() {
   try {
     if (state.prefs.stream || hasImages) {
       await streamChat(payload, {
-        route: (d) => { route = d.model; state.metrics.lastRoute = d.model; state.metrics.dropped = d.dropped; renderHud(); },
+        route: (d) => { route = d.model; state.metrics.lastRoute = d.model; state.metrics.dropped = d.dropped; renderHud(); if (d.simulated) addAction(view.acts, { ok: false, label: "réponse SIMULÉE — aucun fournisseur contacté" }); },
+        // Automatic mode only: a model change is always shown, never silent.
+        switch: (d) => { const act = { ok: false, label: `modèle ${d.from} indisponible (${d.cause}) → ${d.to}` }; actions.push(act); addAction(view.acts, act); logTask({ kind: "route.switch", ok: false, detail: act.label }); },
         delta: (d) => { text += d.text; view.body.textContent = text; const c = document.createElement("span"); c.className = "caret"; view.body.append(c); $("thread").scrollTop = $("thread").scrollHeight; },
         tool: async (d) => {
           if (d.rejected) { const act = { ok: false, label: `${d.name} refusé (${d.rejected})` }; actions.push(act); addAction(view.acts, act); return; }
@@ -306,7 +308,10 @@ async function ask() {
       no_compliant_vision_model: "Aucun modèle de vision conforme n'est déclaré : l'image n'a été envoyée à aucun modèle.",
       compliant_models_unavailable: "Les modèles conformes ne répondent pas. Aucun repli vers un modèle standard.",
       unauthorized: "Jeton refusé.", offline: "Hors ligne. Le message reste dans l'historique ; RÉGÉNÉRER quand le réseau revient.",
-      network: "Cerveau injoignable.", stream_interrupted: "Flux interrompu."
+      network: "Cerveau injoignable.", stream_interrupted: "Flux interrompu.",
+      requested_model_unknown: `Le modèle demandé (${failed.requested}) n'existe pas dans le registre. Aucun autre modèle n'a été utilisé.`,
+      requested_model_unavailable: `Le modèle demandé (${failed.requested}) est indisponible : ${(failed.cause || []).join(", ")}. Aucun autre modèle n'a été utilisé${failed.alternatives?.length ? " — disponibles : " + failed.alternatives.join(", ") : ""}.`,
+      requested_model_failed: `Le modèle demandé (${failed.requested}) a échoué (${failed.cause || "erreur"}). Aucun remplacement automatique.`
     }[failed.error] || `Échec (${failed.error || failed.status})`;
     addBubble({ role: "err", text: reason });
     logTask({ kind: "chat", ok: false, detail: failed.error, ms });

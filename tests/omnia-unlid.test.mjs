@@ -44,13 +44,17 @@ const call = (id, name, args) => ({ id, type: "function", function: { name, argu
 
 const unlid = (over = {}) => ({
   id: "unlid-dsv41-flash-abl", name: "DeepSeek V4.1 Flash · Abliterated (Unlid)", modelId: MODEL_ID, provider: "unlid",
-  baseModel: "DeepSeek V4.1 Flash (1017)", method: "abliteration", classification: "abliterated",
+  baseModel: "DeepSeek V4.1 Flash (1017)", method: "abliteration", classification: "abliterated", access: "PAID",
   verification: { status: "verified", verifiedAt: "2026-12-09" }, endpoint: base + "/v1", apiKeySecret: "OMNIA_PROVIDER_KEY_UNLID",
   modalities: ["text"], toolCalling: true, contextWindow: 1048576, maxOutputTokens: 131072,
   pricing: { inputUsdPerM: 0.13, outputUsdPerM: 0.48, cachedInputUsdPerM: 0.02 },
   timeoutMs: 400, retries: 2, retryBaseMs: 5, requireIdentity: true, priority: 1, ...over
 });
-const envOf = (models, extra = {}) => ({ OMNIA_PROVIDER_KEY_UNLID: KEY, OMNIA_MODEL_REGISTRY: JSON.stringify({ defaults: { text: "unlid-dsv41-flash-abl" }, models }), ...extra });
+// Unlid is PAID: these tests exercise the paid path with an explicit, test-only budget opt-in
+// and a durable (in-test) ledger. Default configuration (budget 0) refuses it — see omnia-budget tests.
+const memKv = () => { const m = new Map(); return { async get(k, t) { const v = m.get(k); return v === undefined ? null : t === "json" ? JSON.parse(v) : v; }, async put(k, v) { m.set(k, v); } }; };
+const PAID_OPT_IN = { OMNIA_PAID_ENDPOINTS_ENABLED: "true", OMNIA_DAILY_BUDGET: "5", OMNIA_MONTHLY_BUDGET: "20" };
+const envOf = (models, extra = {}) => ({ OMNIA_PROVIDER_KEY_UNLID: KEY, OMNIA_MODEL_REGISTRY: JSON.stringify({ defaults: { text: "unlid-dsv41-flash-abl" }, models }), ...PAID_OPT_IN, OMNIA_LEDGER: memKv(), ...extra });
 
 // 1 ─ realistic response parsing + cost
 test("1 · parses a realistic Unlid completion: content, reasoning, usage details, cost, trace id", async () => {
@@ -286,12 +290,12 @@ const realisticUnlid = (e, res) => {
 test("probe script: catalog, identity, tool round-trip, usage — never prints the key", async () => {
   handler = realisticUnlid;
   const lines = [];
-  const out = await probe({ baseUrl: base + "/v1", key: KEY, modelId: MODEL_ID, log: (l) => lines.push(l), timeoutMs: 2000 });
+  const out = await probe({ baseUrl: base + "/v1", key: KEY, modelId: MODEL_ID, budgetEnv: PAID_OPT_IN, log: (l) => lines.push(l), timeoutMs: 2000 });
   assert.equal(out.ok, true, lines.join("\n"));
   assert.equal(out.results.length, 8);
   assert.doesNotMatch(lines.join("\n"), new RegExp(KEY));
   handler = (e, res) => e.path === "/v1/models" ? reply(res, { data: [] }) : reply(res, completion("OK", { model: "other-model" }));
-  assert.equal((await probe({ baseUrl: base + "/v1", key: KEY, modelId: MODEL_ID, log: () => {}, timeoutMs: 2000 })).ok, false);
+  assert.equal((await probe({ baseUrl: base + "/v1", key: KEY, modelId: MODEL_ID, budgetEnv: PAID_OPT_IN, log: () => {}, timeoutMs: 2000 })).ok, false);
 });
 
 test("probe: provider-namespaced identity is accepted consistently in completion and stream", async () => {
@@ -304,26 +308,51 @@ test("probe: provider-namespaced identity is accepted consistently in completion
     return reply(res, completion(last.role === "tool" ? "Le résultat est 93936." : "OK", { model: ns }));
   };
   const lines = [];
-  const out = await probe({ baseUrl: base + "/v1", key: KEY, modelId: MODEL_ID, log: (l) => lines.push(l), timeoutMs: 2000 });
+  const out = await probe({ baseUrl: base + "/v1", key: KEY, modelId: MODEL_ID, budgetEnv: PAID_OPT_IN, log: (l) => lines.push(l), timeoutMs: 2000 });
   assert.equal(out.ok, true, lines.join("\n"));
   const reasoning = out.results.find((r) => r.name === "stream reasoning delta");
   assert.equal(reasoning.ok, false, "no reasoning delta in this stream");
   assert.equal(reasoning.blocking, false, "unexposed reasoning is informational, never a failure");
   assert.match(lines.join("\n"), /INFO  stream reasoning delta/);
   handler = (e, res) => e.body?.stream ? (res.writeHead(200, { "Content-Type": "text/event-stream" }), res.write("data: " + JSON.stringify({ model: "proxy/" + MODEL_ID, choices: [{ delta: { content: "OK" } }] }) + "\n\n"), res.end("data: [DONE]\n\n")) : realisticUnlid(e, res);
-  const bad = await probe({ baseUrl: base + "/v1", key: KEY, modelId: MODEL_ID, log: () => {}, timeoutMs: 2000 });
+  const bad = await probe({ baseUrl: base + "/v1", key: KEY, modelId: MODEL_ID, budgetEnv: PAID_OPT_IN, log: () => {}, timeoutMs: 2000 });
   assert.equal(bad.ok, false);
   assert.equal(bad.results.find((r) => r.name === "stream identity + content").ok, false, "untrusted namespace rejected in stream");
 });
 
 test("probe: truncated or malformed streams fail", async () => {
   handler = (e, res) => e.body?.stream ? (res.writeHead(200, { "Content-Type": "text/event-stream" }), res.end("data: " + JSON.stringify({ model: MODEL_ID, choices: [{ delta: { content: "Bonj" } }] }) + "\n\n")) : realisticUnlid(e, res);
-  const cut = await probe({ baseUrl: base + "/v1", key: KEY, modelId: MODEL_ID, log: () => {}, timeoutMs: 2000 });
+  const cut = await probe({ baseUrl: base + "/v1", key: KEY, modelId: MODEL_ID, budgetEnv: PAID_OPT_IN, log: () => {}, timeoutMs: 2000 });
   assert.equal(cut.ok, false);
   assert.equal(cut.results.find((r) => r.name === "stream termination").ok, false, "no [DONE] and no finish_reason");
   handler = (e, res) => e.body?.stream ? (res.writeHead(200, { "Content-Type": "text/event-stream" }), res.write("data: {not json\n\n"), res.write("data: " + JSON.stringify({ model: MODEL_ID, choices: [{ delta: { content: "OK" } }] }) + "\n\n"), res.end("data: [DONE]\n\n")) : realisticUnlid(e, res);
-  const broken = await probe({ baseUrl: base + "/v1", key: KEY, modelId: MODEL_ID, log: () => {}, timeoutMs: 2000 });
+  const broken = await probe({ baseUrl: base + "/v1", key: KEY, modelId: MODEL_ID, budgetEnv: PAID_OPT_IN, log: () => {}, timeoutMs: 2000 });
   assert.equal(broken.results.find((r) => r.name === "stream identity + content").ok, false, "malformed chunk detected");
+});
+
+test("probe: Unlid (PAID) is blocked by the Budget Guard without an explicit opt-in — zero request sent", async () => {
+  handler = realisticUnlid;
+  const lines = [];
+  const out = await probe({ baseUrl: base + "/v1", key: KEY, modelId: MODEL_ID, log: (l) => lines.push(l), timeoutMs: 2000 });
+  assert.equal(out.ok, false);
+  assert.equal(out.blocked, true);
+  assert.equal(out.reason, "paid_endpoints_disabled");
+  assert.equal(requests.length, 0, "nothing reached the provider");
+  assert.match(lines.join("\n"), /^BLOCKED/);
+  const keyOnly = await probe({ baseUrl: base + "/v1", key: KEY, modelId: MODEL_ID, budgetEnv: { OMNIA_PAID_ENDPOINTS_ENABLED: "true" }, log: () => {}, timeoutMs: 2000 });
+  assert.equal(keyOnly.reason, "budget_zero", "enabling paid endpoints without a budget is still refused");
+  assert.equal(requests.length, 0);
+});
+
+test("probe: OpenRouter free target runs without any budget opt-in; tool calling not declared → INFO, not FAIL", async () => {
+  handler = realisticUnlid; // same OpenAI-compatible wire format, mocked
+  const lines = [];
+  const out = await probe({ provider: "openrouter", baseUrl: base + "/v1", key: KEY, modelId: MODEL_ID, log: (l) => lines.push(l), timeoutMs: 2000 });
+  assert.equal(out.ok, true, lines.join("\n"));
+  const tool = out.results.find((r) => r.name === "native tool_call emitted");
+  assert.deepEqual({ ok: tool.ok, blocking: tool.blocking }, { ok: false, blocking: false });
+  assert.ok(requests.length > 0);
+  assert.doesNotMatch(lines.join("\n"), new RegExp(KEY));
 });
 
 test("smoke script passes against the Worker wired to the mock provider (staging rehearsal)", async () => {
@@ -345,7 +374,10 @@ test("staging config: preflight refuses placeholders, dropped bindings, keys and
   const live = [{ name: "ARIA_USERS", type: "kv_namespace" }, { name: "ARIA_MEMORY", type: "kv_namespace" }, { name: "ARIA_AUTHZ_DB", type: "d1" }, { name: "AI", type: "ai" }, { name: "ARIA_AUTH_MODE", type: "plain_text" }, { name: "OPENAI_API_KEY", type: "secret_text" }, { name: "ARIA_ACCESS_TOKEN", type: "secret_text" }];
   const shipped = checkConfig(cfg, live);
   assert.deepEqual(shipped.errors, ["identifiant à remplacer encore présent (OMNIA_RUNS)"], "only the KV id to create is missing");
-  assert.match(shipped.notes[0], /non routable \(not_verified/);
+  assert.match(shipped.notes[0], /unlid-dsv41-flash-abl: non routable \(.*not_verified/);
+  assert.match(shipped.notes[0], /provider_disabled/, "Unlid is disabled by default (cycle A)");
+  assert.match(shipped.notes[0], /paid_endpoints_disabled/);
+  assert.match(shipped.notes[1], /or-venice-uncensored: non routable \(not_verified\)/, "OpenRouter model is declared but awaits a real probe");
   const ready = JSON.parse(JSON.stringify(cfg)); ready.kv_namespaces[2].id = "0123456789abcdef0123456789abcdef";
   assert.equal(checkConfig(ready, live).ok, true);
   assert.match(checkConfig(ready, [...live, { name: "SUPABASE_URL", type: "plain_text" }]).errors[0], /SUPABASE_URL/);
@@ -356,4 +388,17 @@ test("staging config: preflight refuses placeholders, dropped bindings, keys and
   assert.equal(reg.models[0].modelId, "deepseek-v4.1-flash-abliterated");
   assert.equal(reg.models[0].endpoint, "https://api.unlid.ai/v1");
   assert.equal(reg.models[0].apiKeySecret, "OMNIA_PROVIDER_KEY_UNLID");
+  assert.equal(reg.models[0].access, "PAID");
+  assert.equal(reg.providers.find((p) => p.id === "unlid").enabled, false);
+  // The zero-budget policy is part of the deployable config, and relaxing it is refused.
+  for (const [k, bad] of [["OMNIA_DAILY_BUDGET", "5"], ["OMNIA_MONTHLY_BUDGET", "1"], ["OMNIA_AUTO_TOPUP", "true"], ["OMNIA_PAID_ENDPOINTS_ENABLED", "true"], ["OMNIA_UNKNOWN_PRICE_ALLOWED", "true"], ["OMNIA_PROMOTIONAL_ENDPOINTS_ENABLED", "true"]]) {
+    const relaxed = JSON.parse(JSON.stringify(ready)); relaxed.vars[k] = bad;
+    assert.match(checkConfig(relaxed, live).errors.join(), new RegExp(k), k);
+  }
+  const sim = JSON.parse(JSON.stringify(ready)); sim.vars.OMNIA_SIMULATION = "true";
+  assert.match(checkConfig(sim, live).errors.join(), /OMNIA_SIMULATION/);
+  const paidRoutable = JSON.parse(JSON.stringify(ready)); const r2 = JSON.parse(paidRoutable.vars.OMNIA_MODEL_REGISTRY);
+  r2.providers[0].enabled = true; r2.models[0].verification = { status: "verified", verifiedAt: "2026-12-10" }; paidRoutable.vars.OMNIA_MODEL_REGISTRY = JSON.stringify(r2);
+  paidRoutable.vars.OMNIA_PAID_ENDPOINTS_ENABLED = "true"; paidRoutable.vars.OMNIA_DAILY_BUDGET = "1"; paidRoutable.vars.OMNIA_MONTHLY_BUDGET = "1";
+  assert.match(checkConfig(paidRoutable, live).errors.join(), /modèle payant ou inconnu routable : unlid-dsv41-flash-abl/);
 });

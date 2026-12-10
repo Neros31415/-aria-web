@@ -3,9 +3,13 @@
 //   · drop a binding that the live staging Worker currently has
 //   · contain a placeholder ID or a secret-looking value
 //   · route to a non-compliant model
+//   · relax the 0 € budget policy (budgets, paid / promotional / unknown-price endpoints, auto top-up, simulation)
 // Usage: CLOUDFLARE_API_TOKEN=… CLOUDFLARE_ACCOUNT_ID=… node scripts/omnia-staging-preflight.mjs
 import { readFileSync } from "node:fs";
-import { describeRegistry } from "../cloudflare/omnia-model-registry.mjs";
+import { describeRegistry, COMPLIANT_CLASSIFICATIONS } from "../cloudflare/omnia-model-registry.mjs";
+
+// The deployed configuration must carry the zero-budget policy explicitly.
+export const ZERO_BUDGET_VARS = Object.freeze({ OMNIA_MONTHLY_BUDGET: "0", OMNIA_DAILY_BUDGET: "0", OMNIA_AUTO_TOPUP: "false", OMNIA_PAID_ENDPOINTS_ENABLED: "false", OMNIA_UNKNOWN_PRICE_ALLOWED: "false", OMNIA_PROMOTIONAL_ENDPOINTS_ENABLED: "false" });
 
 export function checkConfig(cfg, liveBindings = null) {
   const errors = [];
@@ -21,9 +25,12 @@ export function checkConfig(cfg, liveBindings = null) {
     if (b.type === "secret_text") continue; // secrets survive deploys
     if (!declared.has(b.name)) errors.push(`binding existant non repris : ${b.name} (${b.type})`);
   }
-  const reg = describeRegistry({ OMNIA_MODEL_REGISTRY: cfg.vars?.OMNIA_MODEL_REGISTRY, OMNIA_PROVIDER_KEY_UNLID: "present-at-runtime" });
+  for (const [k, v] of Object.entries(ZERO_BUDGET_VARS)) if (String(cfg.vars?.[k]) !== v) errors.push(`politique budget 0 € non respectée : ${k} doit valoir "${v}"`);
+  if (String(cfg.vars?.OMNIA_SIMULATION ?? "false") === "true") errors.push("OMNIA_SIMULATION ne doit pas être activé dans une config déployée");
+  const reg = describeRegistry({ ...(cfg.vars || {}), OMNIA_MODEL_REGISTRY: cfg.vars?.OMNIA_MODEL_REGISTRY, OMNIA_PROVIDER_KEY_UNLID: "present-at-runtime", OMNIA_PROVIDER_KEY_OPENROUTER: "present-at-runtime" });
   if (reg.errors.length) errors.push("registre invalide : " + reg.errors.join(","));
-  for (const m of reg.models) if (!["abliterated", "uncensored", "heretic", "low-refusal-derivative"].includes(m.classification)) errors.push("modèle non conforme dans le registre : " + m.id);
+  for (const m of reg.models) if (!COMPLIANT_CLASSIFICATIONS.includes(m.classification)) errors.push("modèle non conforme dans le registre : " + m.id);
+  for (const m of reg.models) if (m.routable && !["FREE_PERMANENT", "LOCAL"].includes(m.access)) errors.push("modèle payant ou inconnu routable : " + m.id);
   const notes = reg.models.map((m) => `${m.id}: ${m.routable ? "routable" : "non routable (" + m.issues.join(",") + ")"}`);
   return { ok: errors.length === 0, errors, notes };
 }

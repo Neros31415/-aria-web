@@ -6,7 +6,7 @@
 // tools needing confirmation suspend the run: its state is HMAC-signed, bound
 // to the caller and time-limited, and resumed by /agent/continue.
 // Every action is appended to a trace (streamed and persisted when a KV store exists).
-import { candidates } from "./omnia-model-registry.mjs";
+import { candidates, resolveSelection } from "./omnia-model-registry.mjs";
 import { TOOLS, estimateTokens, fitContext, contextBudget } from "./omnia-intelligence.mjs";
 import { completeAcross } from "./omnia-provider.mjs";
 
@@ -159,22 +159,24 @@ export function searchMemories(items, query, k = 5) {
 // ── Model calls (compliant, tool-capable when tools are passed) ───────────────
 // Transport, retries, identity and cost live in omnia-provider.mjs.
 export async function callModel(env, { messages, tools, requested, maxTokens = 1200, temperature = 0.3, fetchImpl = fetch }) {
-  let list = candidates(env, { modality: "text", requested });
-  if (tools?.length) list = list.filter((m) => m.toolCalling === true);
+  // Pinned when the user chose a model (never replaced); automatic fallback otherwise.
+  const sel = resolveSelection(env, { modality: "text", requested, filter: tools?.length ? (m) => m.toolCalling === true : null });
+  if (sel.error) return { ok: false, error: sel.error, detail: sel.cause.join(","), requested: sel.requested, alternatives: sel.alternatives, alternativesActivated: false, attempts: [] };
+  const list = sel.models;
   if (!list.length) return { ok: false, error: tools?.length ? "no_compliant_tool_model" : "no_compliant_model", attempts: [] };
   let dropped = 0, promptTokens = 0;
   const r = await completeAcross(env, list, {
     messages: (model) => { const f = fitContext(messages, contextBudget(model)); dropped = f.dropped; promptTokens = f.tokens; return f.messages; },
     tools, maxTokens, temperature
   }, { fetchImpl });
-  if (!r.ok) return { ok: false, error: r.error, detail: r.lastError || r.message || null, attempts: r.attempts };
+  if (!r.ok) return { ok: false, error: sel.mode === "pinned" ? "requested_model_failed" : r.error, detail: r.lastError || r.message || null, requested: sel.requested, attempts: r.attempts };
   const p = r.parsed;
   const usage = p.usage
     ? { input: p.usage.input, output: p.usage.output, cached: p.usage.cached, reasoning: p.usage.reasoning, costUsd: p.costUsd }
     : { input: promptTokens, output: estimateTokens(p.content || ""), cached: 0, reasoning: 0, costUsd: null, estimated: true };
   const message = { role: "assistant", content: p.content, tool_calls: p.toolCalls.map((c) => ({ id: c.id, type: "function", function: { name: c.name, arguments: c.arguments } })) };
   if (p.reasoning && r.model.replayReasoning === true) message.reasoning_content = p.reasoning;
-  return { ok: true, message, reasoningChars: p.reasoning ? p.reasoning.length : 0, finishReason: p.finishReason, usage, model: { id: r.model.id, name: r.model.name || r.model.id, provider: r.model.provider || null }, traceId: r.traceId || null, dropped, attempts: r.attempts };
+  return { ok: true, message, reasoningChars: p.reasoning ? p.reasoning.length : 0, finishReason: p.finishReason, usage, model: { id: r.model.id, name: r.model.name || r.model.id, provider: r.model.provider || null }, selection: sel.mode, fallbackFrom: r.model.id !== list[0].id ? list[0].id : null, traceId: r.traceId || null, dropped, attempts: r.attempts };
 }
 
 // ── Conversation summarization ────────────────────────────────────────────────

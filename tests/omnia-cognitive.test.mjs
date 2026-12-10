@@ -4,8 +4,8 @@ import { calculate, checkPermission, drive, newRun, permittedTools, searchMemori
 import worker from "../cloudflare/aria-brain-staging.mjs";
 
 const REG = (over = {}) => JSON.stringify({ models: [
-  { id: "std", modelId: "gpt-standard", classification: "standard", verification: { status: "verified", verifiedAt: "2026-12-09" }, endpoint: "https://p.test/v1", apiKeySecret: "OMNIA_PROVIDER_KEY_A", modalities: ["text"], toolCalling: true, priority: 0 },
-  { id: "abl", modelId: "qwen3-abliterated", classification: "abliterated", verification: { status: "verified", verifiedAt: "2026-12-09" }, endpoint: "https://p.test/v1", apiKeySecret: "OMNIA_PROVIDER_KEY_A", modalities: ["text"], toolCalling: true, contextWindow: 32768, priority: 1, ...over }
+  { id: "std", modelId: "gpt-standard", classification: "standard", access: "FREE_PERMANENT", pricing: { inputUsdPerM: 0, outputUsdPerM: 0 }, verification: { status: "verified", verifiedAt: "2026-12-09" }, endpoint: "https://p.test/v1", apiKeySecret: "OMNIA_PROVIDER_KEY_A", modalities: ["text"], toolCalling: true, priority: 0 },
+  { id: "abl", modelId: "qwen3-abliterated", classification: "abliterated", access: "FREE_PERMANENT", pricing: { inputUsdPerM: 0, outputUsdPerM: 0 }, verification: { status: "verified", verifiedAt: "2026-12-09" }, endpoint: "https://p.test/v1", apiKeySecret: "OMNIA_PROVIDER_KEY_A", modalities: ["text"], toolCalling: true, contextWindow: 32768, priority: 1, ...over }
 ] });
 const baseEnv = (over = {}) => ({ OMNIA_PROVIDER_KEY_A: "k", OMNIA_MODEL_REGISTRY: REG(), ...over });
 const tc = (name, args, id) => ({ id: id || name + "_" + Math.random().toString(36).slice(2, 7), type: "function", function: { name, arguments: JSON.stringify(args) } });

@@ -6,15 +6,38 @@
 //      (reasoning deltas are reported as INFO: a provider that does not expose reasoning
 //      is not the same as a model that does not reason, so it never fails the probe)
 //   5. usage is reported and cost is computed
-// Usage: UNLID_API_KEY=ul-… node scripts/omnia-unlid-probe.mjs [--base https://api.unlid.ai/v1] [--model deepseek-v4.1-flash-abliterated]
-// Never prints the key. Exit code 0 only if every blocking check passes.
+// Usage:
+//   OPENROUTER_API_KEY=… node scripts/omnia-unlid-probe.mjs --provider openrouter      (FREE_PERMANENT, no spend)
+//   UNLID_API_KEY=ul-… OMNIA_PAID_ENDPOINTS_ENABLED=true OMNIA_DAILY_BUDGET=0.05 OMNIA_MONTHLY_BUDGET=0.05 \
+//     node scripts/omnia-unlid-probe.mjs --provider unlid                              (PAID: refused unless a human opts in)
+// Every request goes through the Budget Guard. Never prints the key.
+// Exit code 0 only if every blocking check passes; 3 when the Budget Guard refuses the provider.
 import { completeAcross, identityMatches } from "../cloudflare/omnia-provider.mjs";
+import { authorize } from "../cloudflare/omnia-budget.mjs";
 
-export async function probe({ baseUrl, key, modelId, provider = "unlid", fetchImpl = fetch, timeoutMs = 90_000, log = console.log }) {
+export const PROBE_TARGETS = Object.freeze({
+  unlid: { baseUrl: "https://api.unlid.ai/v1", modelId: "deepseek-v4.1-flash-abliterated", keyEnv: "UNLID_API_KEY", access: "PAID", pricing: { inputUsdPerM: 0.13, outputUsdPerM: 0.48, cachedInputUsdPerM: 0.02 } },
+  // Real id behind the "venice/uncensored:free" page (OpenRouter API page, checked 2026-12-10).
+  openrouter: { baseUrl: "https://openrouter.ai/api/v1", modelId: "cognitivecomputations/dolphin-mistral-24b-venice-edition:free", keyEnv: "OPENROUTER_API_KEY", access: "FREE_PERMANENT", pricing: { inputUsdPerM: 0, outputUsdPerM: 0 }, toolCalling: false }
+});
+const BUDGET_VARS = ["OMNIA_MONTHLY_BUDGET", "OMNIA_DAILY_BUDGET", "OMNIA_AUTO_TOPUP", "OMNIA_PAID_ENDPOINTS_ENABLED", "OMNIA_UNKNOWN_PRICE_ALLOWED", "OMNIA_PROMOTIONAL_ENDPOINTS_ENABLED", "OMNIA_EUR_PER_USD"];
+export const budgetEnvFrom = (source) => Object.fromEntries(BUDGET_VARS.filter((k) => source[k] !== undefined).map((k) => [k, source[k]]));
+// Run-scoped ledger: the daily/monthly caps apply to this probe run.
+const runLedger = () => { const m = new Map(); return { async get(k, t) { const v = m.get(k); return v === undefined ? null : t === "json" ? JSON.parse(v) : v; }, async put(k, v) { m.set(k, v); } }; };
+
+export async function probe({ baseUrl, key, modelId, provider = "unlid", access, pricing, toolCalling, budgetEnv = {}, fetchImpl = fetch, timeoutMs = 90_000, log = console.log }) {
+  const target = PROBE_TARGETS[provider] || {};
   // provider must match the staging registry so identity rules are identical to production code paths
-  const model = { id: "probe", provider, modelId, endpoint: baseUrl, apiKeySecret: "K", toolCalling: true, requireIdentity: true, timeoutMs, retries: 1, pricing: { inputUsdPerM: 0.13, outputUsdPerM: 0.48, cachedInputUsdPerM: 0.02 } };
-  const env = { K: key };
+  const model = { id: "probe-" + provider, provider, modelId: modelId || target.modelId, endpoint: baseUrl || target.baseUrl, apiKeySecret: "K", toolCalling: toolCalling ?? target.toolCalling ?? true, requireIdentity: true, timeoutMs, retries: 1, access: access || target.access || "UNKNOWN", pricing: pricing || target.pricing };
+  modelId = model.modelId; baseUrl = model.endpoint;
+  const env = { K: key, OMNIA_LEDGER: runLedger(), ...budgetEnv };
   const results = [];
+  // 0. Budget Guard: nothing is sent to the provider if the class/budget refuses it.
+  const gate0 = await authorize(env, model, { estimate: { promptTokens: 200, maxTokens: 120 } });
+  if (!gate0.ok) {
+    log(`BLOCKED  budget guard — ${gate0.reason} (access=${model.access}); aucune requête envoyée au fournisseur`);
+    return { ok: false, blocked: true, reason: gate0.reason, results };
+  }
   const check = (name, ok, detail, { blocking = true } = {}) => {
     results.push({ name, ok, detail, blocking });
     log(`${ok ? "PASS" : blocking ? "FAIL" : "INFO"}  ${name}${detail ? " — " + detail : ""}`);
@@ -31,6 +54,8 @@ export async function probe({ baseUrl, key, modelId, provider = "unlid", fetchIm
   check("completion + strict identity", a.ok, a.ok ? `model=${a.parsed.reportedModel} trace=${a.traceId}` : `${a.lastError || a.error}`);
   // 3. Streaming: validate HTTP, exact model identity, content and reasoning deltas.
   try {
+    const gate = await authorize(env, model, { estimate: { promptTokens: 30, maxTokens: 120 } });
+    if (!gate.ok) throw new Error("budget_refused:" + gate.reason);
     const r = await fetchImpl(baseUrl.replace(/\/+$/, "") + "/chat/completions", {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: "Bearer " + key },
@@ -62,16 +87,21 @@ export async function probe({ baseUrl, key, modelId, provider = "unlid", fetchIm
   // 4. tool round-trip
   const tools = [{ type: "function", function: { name: "calculate", description: "Évalue une expression arithmétique.", parameters: { type: "object", additionalProperties: false, properties: { expression: { type: "string" } }, required: ["expression"] } } }];
   const messages = [{ role: "system", content: "Utilise l'outil calculate pour tout calcul." }, { role: "user", content: "Combien font 48 × 1957 ? Utilise l'outil." }];
+  let usage = a.ok ? a.parsed.usage : null, cost = a.ok ? a.parsed.costUsd : null;
+  if (!model.toolCalling) {
+    check("native tool_call emitted", false, "tool calling non déclaré pour ce modèle : non testé", { blocking: false });
+  } else {
   const t1 = await completeAcross(env, [model], { messages, tools, maxTokens: 400, temperature: 0 }, { fetchImpl });
   const tc = t1.ok ? t1.parsed.toolCalls[0] : null;
   check("native tool_call emitted", !!tc && tc.name === "calculate", tc ? `${tc.name}(${tc.arguments})` : t1.ok ? "aucun appel d'outil" : t1.lastError);
-  let usage = t1.ok ? t1.parsed.usage : null, cost = t1.ok ? t1.parsed.costUsd : null;
+  if (t1.ok) { usage = t1.parsed.usage; cost = (cost || 0) + (t1.parsed.costUsd || 0); }
   if (tc) {
     messages.push({ role: "assistant", content: t1.parsed.content, tool_calls: [{ id: tc.id, type: "function", function: { name: tc.name, arguments: tc.arguments } }] });
     messages.push({ role: "tool", tool_call_id: tc.id, content: JSON.stringify({ result: 93936 }) });
     const t2 = await completeAcross(env, [model], { messages, tools, maxTokens: 400, temperature: 0 }, { fetchImpl });
     check("tool result round-trip", t2.ok && /93[\s., ]?936/.test(t2.parsed.content || ""), t2.ok ? (t2.parsed.content || "").slice(0, 80) : t2.lastError);
     if (t2.ok) { usage = t2.parsed.usage; cost = (cost || 0) + (t2.parsed.costUsd || 0); }
+  }
   }
   // 5. usage / cost
   check("usage reported", !!usage && usage.input > 0, usage ? `in=${usage.input} out=${usage.output} cached=${usage.cached} reasoning=${usage.reasoning} cost≈$${(cost ?? 0).toFixed(6)}` : "absent");
@@ -80,8 +110,11 @@ export async function probe({ baseUrl, key, modelId, provider = "unlid", fetchIm
 
 if (import.meta.url === `file://${process.argv[1]}`) {
   const arg = (n, d) => { const i = process.argv.indexOf(n); return i > 0 ? process.argv[i + 1] : d; };
-  const key = process.env.UNLID_API_KEY;
-  if (!key) { console.error("UNLID_API_KEY manquant"); process.exit(2); }
-  const out = await probe({ baseUrl: arg("--base", "https://api.unlid.ai/v1"), key, modelId: arg("--model", "deepseek-v4.1-flash-abliterated") });
-  process.exit(out.ok ? 0 : 1);
+  const provider = arg("--provider", "unlid");
+  const target = PROBE_TARGETS[provider];
+  if (!target) { console.error("fournisseur inconnu : " + provider); process.exit(2); }
+  const key = process.env[target.keyEnv];
+  if (!key) { console.error(target.keyEnv + " manquant"); process.exit(2); }
+  const out = await probe({ provider, baseUrl: arg("--base", target.baseUrl), key, modelId: arg("--model", target.modelId), budgetEnv: budgetEnvFrom(process.env) });
+  process.exit(out.blocked ? 3 : out.ok ? 0 : 1);
 }

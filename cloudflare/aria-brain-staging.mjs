@@ -162,6 +162,8 @@ import { describeAgents, normalizeContent, streamTurn } from "./omnia-intelligen
 import { handleAgentRoute, isAgentRoute } from "./omnia-agent-routes.mjs";
 import { describeCognitiveAgents } from "./omnia-cognitive.mjs";
 import { handleMedia, mediaCapabilities } from "./omnia-media.mjs";
+import { handleApiV1, isApiV1Route } from "./omnia-api-v1.mjs";
+import { transportFor } from "./omnia-providers.mjs";
 
 export default {
   async fetch(req, env) {
@@ -217,14 +219,17 @@ export default {
         memoryStatus
       });
     }
+    // Simulation (OMNIA_SIMULATION=true) only answers models whose key is absent, locally and labelled.
+    const transport = transportFor(env);
     const agentRoute = isAgentRoute(url.pathname);
+    const apiV1Route = isApiV1Route(url.pathname);
     const mediaRoute = url.pathname === "/media/capabilities" || /^\/media\/[a-z0-9-]{2,24}$/.test(url.pathname);
-    if (url.pathname !== "/chat" && url.pathname !== "/memory" && url.pathname !== "/models" && url.pathname !== "/agents" && !agentRoute && !mediaRoute) return json({ error: "not_found" }, 404);
+    if (url.pathname !== "/chat" && url.pathname !== "/memory" && url.pathname !== "/models" && url.pathname !== "/agents" && !agentRoute && !mediaRoute && !apiV1Route) return json({ error: "not_found" }, 404);
     if (url.pathname === "/chat" && req.method !== "POST") return json({ error: "method_not_allowed" }, 405);
     if (url.pathname === "/memory" && !["GET", "PUT", "DELETE"].includes(req.method)) return json({ error: "method_not_allowed" }, 405);
     if (url.pathname === "/agents" && req.method !== "GET") return json({ error: "method_not_allowed" }, 405);
     if (url.pathname === "/models" && req.method !== "GET") return json({ error: "method_not_allowed" }, 405);
-    if (url.pathname === "/chat" && candidates(env).length === 0) return json({ error: "no_compliant_model" }, 503);
+    if (url.pathname === "/chat" && candidates(transport.env).length === 0) return json({ error: "no_compliant_model" }, 503);
     const auth = await authenticateRequest(req, env);
     if (!auth.ok) return json({ error: auth.error }, auth.status);
     const individualAuth = auth.mode === "individual";
@@ -237,7 +242,8 @@ export default {
     const validClientId = (value) =>
       typeof value === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
 
-    if (url.pathname === "/models") return json(describeRegistry(env));
+    if (apiV1Route) return handleApiV1(req, env, url, { json, fetchImpl: (...a) => fetch(...a) });
+    if (url.pathname === "/models") return json(describeRegistry(env)); // legacy alias of GET /api/v1/models
     if (url.pathname === "/agents") return json({ agents: describeAgents(env), cognitive: describeCognitiveAgents(env) });
     if (url.pathname === "/media/capabilities") return json({ media: mediaCapabilities(env) });
     if (mediaRoute) {
@@ -245,10 +251,10 @@ export default {
       const raw = await readLimitedBody(req, 8_500_000);
       if (raw.tooLarge) return json({ error: "request_too_large" }, 413);
       let mediaBody; try { mediaBody = JSON.parse(raw.text || "null"); } catch { return json({ error: "invalid_json" }, 400); }
-      const out = await handleMedia(url.pathname.split("/").pop(), mediaBody, env, { journal: env.OMNIA_RUNS || null, owner: auth.ownerId ? "u_" + auth.ownerId : "legacy" });
+      const out = await handleMedia(url.pathname.split("/").pop(), mediaBody, transport.env, { fetchImpl: transport.fetchImpl, journal: env.OMNIA_RUNS || null, owner: auth.ownerId ? "u_" + auth.ownerId : "legacy" });
       return json(out.body, out.status);
     }
-    if (agentRoute) return handleAgentRoute(req, env, url, { json, headers, auth, readLimitedBody, authorizeMemoryOperation, validClientId, fetchImpl: (...a) => fetch(...a) });
+    if (agentRoute) return handleAgentRoute(req, transport.env, url, { json, headers, auth, readLimitedBody, authorizeMemoryOperation, validClientId, fetchImpl: transport.fetchImpl });
 
     if (url.pathname === "/memory") {
       if (individualAuth && !canonicalAccountIdentity) {
@@ -471,23 +477,25 @@ export default {
         }
       };
       const streamInstructions = instructions.replace(/\n\nFormat de sortie obligatoire[\s\S]*$/, "") + "\n\nRéponds en texte naturel. Pour agir sur l'application (carte, tâches, espaces, mémoire), utilise uniquement les outils fournis ; n'affirme jamais qu'une action est faite avant son résultat." + appStateBlock(body.appState);
-      const stream = streamTurn(env, {
+      const stream = streamTurn(transport.env, {
         ...modeProfiles[mode],
         mode,
+        fetchImpl: transport.fetchImpl,
         requested: requestedModel,
         serverTools,
         messages: [{ role: "system", content: streamInstructions }, ...conversation.map((m) => ({ role: m.role, content: m.content }))]
       });
       return new Response(stream, { status: 200, headers: { ...headers, "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-store", "X-Accel-Buffering": "no" } });
     }
-    const result = await chatThroughRegistry(env, {
+    const result = await chatThroughRegistry(transport.env, {
       ...modeProfiles[mode],
+      fetchImpl: transport.fetchImpl,
       requested: requestedModel,
       messages: [{ role: "system", content: instructions }, ...conversation.map((m) => ({ role: m.role, content: m.content }))]
     });
     if (!result.ok) {
-      const status = result.error === "no_compliant_model" ? 503 : 502;
-      return json({ error: result.error, attempts: result.attempts.map((a) => ({ id: a.id, status: a.status })) }, status);
+      const status = result.error === "requested_model_unknown" ? 404 : result.error === "no_compliant_model" || result.error === "requested_model_unavailable" ? 503 : 502;
+      return json({ error: result.error, ...(result.requested ? { requested: result.requested, cause: result.cause ?? null, alternatives: result.alternatives || [], alternativesActivated: false } : {}), attempts: result.attempts.map((a) => ({ id: a.id, status: a.status, ...(a.code ? { code: a.code } : {}) })) }, status);
     }
     const allowedActions = new Set(["none", "open_visualization", "close_visualization", "open_memory", "close_widgets"]);
     const allowedScenes = new Set(["none", "globe", "map", "finance", "engine", "scientific_model", "other"]);

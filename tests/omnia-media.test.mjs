@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { handleMedia, mediaCapabilities } from "../cloudflare/omnia-media.mjs";
 import worker from "../cloudflare/aria-brain-staging.mjs";
 
-const model = (id, modalities, classification = "abliterated") => ({ id, modelId: id + "-model", classification, verification: { status: "verified", verifiedAt: "2026-12-09" }, endpoint: "https://m.test/v1", apiKeySecret: "OMNIA_PROVIDER_KEY_M", modalities });
+const model = (id, modalities, classification = "abliterated") => ({ id, modelId: id + "-model", classification, access: "FREE_PERMANENT", pricing: { inputUsdPerM: 0, outputUsdPerM: 0 },  verification: { status: "verified", verifiedAt: "2026-12-09" }, endpoint: "https://m.test/v1", apiKeySecret: "OMNIA_PROVIDER_KEY_M", modalities });
 const envOf = (models) => ({ OMNIA_PROVIDER_KEY_M: "km", OMNIA_MODEL_REGISTRY: JSON.stringify({ models }) });
 
 test("capabilities reflect compliant models and adapter status", () => {

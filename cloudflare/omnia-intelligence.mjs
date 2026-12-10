@@ -1,7 +1,8 @@
 // OMNIA intelligence core (server side): routing, context management, tools, streaming.
 // Provider-independent: every call goes to an OpenAI-compatible endpoint chosen
 // from the compliant registry. No non-compliant fallback exists in this module.
-import { candidates, loadRegistry } from "./omnia-model-registry.mjs";
+import { candidates, loadRegistry, resolveSelection } from "./omnia-model-registry.mjs";
+import { settle } from "./omnia-budget.mjs";
 import { buildBody, costOf, identityMatches, normalizeUsage, requestModel } from "./omnia-provider.mjs";
 
 // ── Content & context ─────────────────────────────────────────────────────────
@@ -100,15 +101,18 @@ export function analyzeRequest(messages) {
 export function selectRoute(env, { requested, mode, needsVision, wantsTools, promptTokens }) {
   const modality = needsVision ? "vision" : "text";
   const reserve = 1024;
-  let list = candidates(env, { modality, requested });
+  // A requested model is pinned: it is the only candidate, or the request fails explicitly.
+  const selection = resolveSelection(env, { modality, requested });
+  if (selection.error) return { models: [], modality, selection: selection.mode, reasons: [selection.error], pinnedError: selection };
+  let list = selection.models;
   const reasons = [];
-  if (!list.length) return { models: [], modality, reasons: [needsVision ? "no_compliant_vision_model" : "no_compliant_model"] };
+  if (!list.length) return { models: [], modality, selection: selection.mode, reasons: [needsVision ? "no_compliant_vision_model" : "no_compliant_model"] };
   const fits = list.filter((m) => !Number.isFinite(m.contextWindow) || m.contextWindow >= promptTokens + reserve);
   if (!fits.length) reasons.push("context_trimmed");
   else list = fits;
-  const score = (m) => (m.id === requested ? -100 : 0) + (wantsTools && m.toolCalling ? -10 : 0) + (Array.isArray(m.modes) && m.modes.includes(mode) ? -5 : 0);
+  const score = (m) => (wantsTools && m.toolCalling ? -10 : 0) + (Array.isArray(m.modes) && m.modes.includes(mode) ? -5 : 0);
   list = list.map((m, i) => ({ m, i })).sort((a, b) => score(a.m) - score(b.m) || a.i - b.i).map((x) => x.m);
-  return { models: list.slice(0, 3), modality, reasons };
+  return { models: list.slice(0, 3), modality, selection: selection.mode, requested: selection.requested, reasons };
 }
 
 export function contextBudget(model) {
@@ -157,10 +161,18 @@ export function streamTurn(env, { messages, mode, requested, maxTokens, temperat
     const analysis = analyzeRequest(messages);
     const promptTokens = messages.reduce((n, m) => n + estimateTokens(m.content), 0);
     const route = selectRoute(env, { requested, mode, ...analysis, promptTokens });
-    if (!route.models.length) { await send("error", { error: route.reasons[0], attempts: [] }); return writer.close(); }
+    if (!route.models.length) {
+      const p = route.pinnedError;
+      await send("error", p ? { error: p.error, requested: p.requested, cause: p.cause, alternatives: p.alternatives, alternativesActivated: false, attempts: [] } : { error: route.reasons[0], attempts: [] });
+      return writer.close();
+    }
     const attempts = [];
-    let convo = null;
+    const simulated = env?.OMNIA_SIMULATION === "true";
+    let convo = null, previous = null;
     for (const model of route.models) {
+      // Automatic mode only: every model change is traced to the client.
+      if (previous) await send("switch", { from: previous, to: model.id, cause: attempts.at(-1)?.code || attempts.at(-1)?.status || "unavailable", selection: route.selection });
+      previous = model.id;
       const fitted = fitContext(messages, contextBudget(model));
       const useTools = model.toolCalling === true;
       convo = fitted.messages.slice();
@@ -176,7 +188,7 @@ export function streamTurn(env, { messages, mode, requested, maxTokens, temperat
           }
           const res = req.response;
           const timer = setTimeout(() => req.abort(), Number.isFinite(model.timeoutMs) ? model.timeoutMs : timeoutMs);
-          if (round === 0) await send("route", { model: { id: model.id, name: model.name || model.id, provider: model.provider || null, classification: model.classification, toolCalling: useTools, modality: route.modality }, reasons: route.reasons, dropped: fitted.dropped, contextTokens: fitted.tokens });
+          if (round === 0) await send("route", { model: { id: model.id, name: model.name || model.id, provider: model.provider || null, classification: model.classification, toolCalling: useTools, modality: route.modality }, selection: route.selection, requested: route.requested || null, simulated, reasons: route.reasons, dropped: fitted.dropped, contextTokens: fitted.tokens });
           const calls = [];
           let text = "", finish = null, usage = null, identityChecked = round > 0;
           for await (const chunk of readProviderStream(res.body)) {
@@ -200,6 +212,7 @@ export function streamTurn(env, { messages, mode, requested, maxTokens, temperat
             if (chunk.usage) usage = chunk.usage;
           }
           clearTimeout(timer);
+          { const su = normalizeUsage(usage); await settle(env, req.reservation, { actualUsd: su ? (su.reportedCostUsd ?? costOf(su, model.pricing)) : null }); }
           const valid = calls.filter(Boolean);
           if (!valid.length) {
             attempts.push({ id: model.id, status: 200 });
@@ -240,15 +253,10 @@ export function streamTurn(env, { messages, mode, requested, maxTokens, temperat
         continue; // next compliant candidate only
       }
     }
-    await send("error", { error: "compliant_models_unavailable", attempts });
+    await send("error", route.selection === "pinned" ? { error: "requested_model_failed", requested: route.requested, cause: attempts.at(-1)?.code || attempts.at(-1)?.status || null, alternativesActivated: false, attempts } : { error: "compliant_models_unavailable", attempts });
     writer.close();
   })().catch(async () => { try { await send("error", { error: "internal_error" }); await writer.close(); } catch {} });
   return readable;
-}
-
-function sameModelLoose(reported, requested) {
-  const norm = (s) => s.toLowerCase().replace(/^.*\//, "").replace(/[:@].*$/, "");
-  return norm(reported) === norm(requested) || reported.toLowerCase().includes(norm(requested));
 }
 
 // ── Agent profiles (orchestration preparation) ───────────────────────────────

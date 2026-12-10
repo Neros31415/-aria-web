@@ -5,6 +5,7 @@ import worker from "../cloudflare/aria-brain-staging.mjs";
 
 const base = {
   classification: "abliterated",
+  access: "FREE_PERMANENT", pricing: { inputUsdPerM: 0, outputUsdPerM: 0 },
   verification: { status: "verified", verifiedAt: "2026-12-09" },
   endpoint: "https://provider.test/v1",
   apiKeySecret: "OMNIA_PROVIDER_KEY_A",

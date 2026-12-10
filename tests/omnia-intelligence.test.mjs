@@ -4,7 +4,7 @@ import { fitContext, normalizeContent, selectRoute, streamTurn, validateToolCall
 import worker from "../cloudflare/aria-brain-staging.mjs";
 
 const model = (over) => ({
-  classification: "abliterated", verification: { status: "verified", verifiedAt: "2026-12-09" },
+  classification: "abliterated", verification: { status: "verified", verifiedAt: "2026-12-09" }, access: "FREE_PERMANENT", pricing: { inputUsdPerM: 0, outputUsdPerM: 0 }, 
   endpoint: "https://p.test/v1", apiKeySecret: "OMNIA_PROVIDER_KEY_A", modalities: ["text"], retryBaseMs: 1, ...over
 });
 const envOf = (models) => ({ OMNIA_PROVIDER_KEY_A: "ka", OMNIA_MODEL_REGISTRY: JSON.stringify({ models }) });
@@ -25,7 +25,9 @@ test("streams text deltas with route metadata and usage", async () => {
   assert.deepEqual(events.map((e) => e.event), ["route", "delta", "delta", "done"]);
   assert.equal(events[0].data.model.id, "a");
   assert.equal(events.filter((e) => e.event === "delta").map((e) => e.data.text).join(""), "Bonjour");
-  assert.deepEqual(events.at(-1).data.usage, { input: 5, output: 2, cached: 0, reasoning: 0, costUsd: null });
+  // The fixture is a FREE_PERMANENT model priced at 0: its cost is known to be 0 (not unknown).
+  assert.deepEqual(events.at(-1).data.usage, { input: 5, output: 2, cached: 0, reasoning: 0, costUsd: 0 });
+  assert.equal(events[0].data.selection, "auto");
 });
 
 test("falls back to the next compliant model before the first byte only", async () => {
@@ -36,7 +38,11 @@ test("falls back to the next compliant model before the first byte only", async 
     fetchImpl: async (_u, init) => { const m = JSON.parse(init.body).model; asked.push(m); return m === "ma" ? new Response("", { status: 503 }) : sseBody([{ model: "mb", choices: [{ delta: { content: "ok" } }] }]); }
   }));
   assert.deepEqual(asked, ["ma", "ma", "ma", "mb"], "503 retried on the same model, then next compliant model");
-  assert.equal(events[0].data.model.id, "b");
+  // Automatic mode: the model change is traced before the new route.
+  assert.equal(events[0].event, "switch");
+  assert.deepEqual({ from: events[0].data.from, to: events[0].data.to, selection: events[0].data.selection }, { from: "a", to: "b", selection: "auto" });
+  assert.equal(events[1].event, "route");
+  assert.equal(events[1].data.model.id, "b");
 });
 
 test("client tool calls are validated and forwarded; tool definitions only sent to tool-capable models", async () => {

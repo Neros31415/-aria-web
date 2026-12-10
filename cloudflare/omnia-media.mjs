@@ -3,7 +3,8 @@
 // Adapters exist only where an OpenAI-compatible wire format is standard;
 // the others are declared, validated and report `adapter_not_implemented`
 // instead of pretending to work.
-import { candidates } from "./omnia-model-registry.mjs";
+import { candidates, resolveSelection } from "./omnia-model-registry.mjs";
+import { authorize, settle, providerOf } from "./omnia-budget.mjs";
 
 const MAX_AUDIO_DATA_URL = 8_000_000;
 const AUDIO_URL = /^data:audio\/(webm|ogg|mp4|mpeg|wav|x-wav|aac|m4a);base64,[A-Za-z0-9+/=]+$/;
@@ -36,6 +37,7 @@ function validate(kind, body) {
     if (typeof body.text !== "string" || !body.text.trim() || body.text.length > 4000) return "invalid_text";
     if (body.voice !== undefined && (typeof body.voice !== "string" || !/^[\w-]{1,40}$/.test(body.voice))) return "invalid_voice";
   } else if (typeof body.prompt !== "string" && !body.image) return "invalid_input";
+  if (body.model !== undefined && (typeof body.model !== "string" || !/^(auto|[a-z0-9][a-z0-9._-]{0,63})$/.test(body.model))) return "invalid_model";
   return null;
 }
 
@@ -79,14 +81,21 @@ export async function handleMedia(kind, body, env, { fetchImpl = fetch, journal,
   if (!spec) return { status: 404, body: { error: "unknown_media_kind" } };
   const invalid = validate(kind, body || {});
   if (invalid) return { status: 400, body: { error: invalid } };
-  const models = candidates(env, { modality: kind });
+  // Pinned when body.model names a model (never replaced); automatic fallback otherwise.
+  const sel = resolveSelection(env, { modality: kind, requested: body.model });
+  if (sel.error) return { status: sel.error === "requested_model_unknown" ? 404 : 503, body: { error: sel.error, kind, requested: sel.requested, cause: sel.cause, alternatives: sel.alternatives, alternativesActivated: false } };
+  const models = sel.models;
   if (!models.length) return { status: 503, body: { error: "no_compliant_model", kind } };
   if (!spec.adapter) return { status: 501, body: { error: "adapter_not_implemented", kind, models: models.map((m) => m.id) } };
   const attempts = [], started = Date.now();
   for (const model of models.slice(0, 3)) {
     try {
+      // Budget Guard right before the provider call.
+      const gate = await authorize(env, model, { provider: providerOf(model), estimate: { images: kind === "image-generation" ? body.n || 1 : 0, promptTokens: Math.ceil(String(body.prompt || body.text || "").length / 3.5) } });
+      if (!gate.ok) { attempts.push({ id: model.id, status: "budget_refused", code: gate.reason }); if (sel.mode === "pinned") break; continue; }
       const r = await runAdapter(kind, env, model, body, fetchImpl);
       attempts.push({ id: model.id, status: r.ok ? 200 : r.status });
+      await settle(env, gate.reservation, { actualUsd: r.ok ? gate.reservation.estimateUsd : null });
       if (r.ok) {
         const rec = { id: crypto.randomUUID(), kind, model: model.id, latencyMs: Date.now() - started, createdAt: Date.now() };
         if (journal) await journal.put(`media:${owner}:${rec.id}`, JSON.stringify({ ...rec, attempts }), { expirationTtl: 30 * 86400, metadata: { kind, model: model.id } });
@@ -95,5 +104,6 @@ export async function handleMedia(kind, body, env, { fetchImpl = fetch, journal,
       if (typeof r.status === "number" && r.status < 500 && r.status !== 429) return { status: 502, body: { error: "provider_error", status: r.status, attempts } };
     } catch { attempts.push({ id: model.id, status: "unreachable" }); }
   }
-  return { status: 502, body: { error: "compliant_models_unavailable", attempts } };
+  if (sel.mode === "pinned") return { status: attempts.some((a) => a.status === "budget_refused") ? 402 : 502, body: { error: "requested_model_failed", requested: sel.requested, cause: attempts.at(-1)?.code || attempts.at(-1)?.status || null, alternativesActivated: false, attempts } };
+  return { status: attempts.length && attempts.every((a) => a.status === "budget_refused") ? 402 : 502, body: { error: "compliant_models_unavailable", attempts } };
 }

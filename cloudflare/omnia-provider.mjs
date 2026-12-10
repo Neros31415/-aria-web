@@ -6,6 +6,8 @@
 // reasoning parsing, usage + cost accounting. It never chooses a model: callers
 // pass registry candidates, which are compliant by construction.
 
+import { authorize, countRetry, settle, providerOf } from "./omnia-budget.mjs";
+
 export const PROVIDER_DEFAULTS = Object.freeze({
   timeoutMs: 60_000,        // per HTTP attempt (reasoning models can take > 25 s)
   retries: 2,               // extra attempts on retryable failures (same model)
@@ -109,10 +111,21 @@ export function buildBody(model, { messages, tools, maxTokens, temperature, stre
 export async function requestModel(env, model, body, { fetchImpl = fetch, onAttempt } = {}) {
   const key = model.apiKeySecret ? env?.[model.apiKeySecret] : null;
   if (model.apiKeySecret && !key) return { ok: false, error: { code: "api_key_secret_missing", retryable: false, skipModel: true }, attempts: [] };
+  // Budget Guard: last check before the request leaves the Worker (cannot be bypassed by callers).
+  const provider = providerOf(model);
+  const promptChars = JSON.stringify(body.messages || "").length;
+  const gate = await authorize(env, model, { provider, estimate: { promptTokens: Math.ceil(promptChars / 3.5), maxTokens: Number(body.max_tokens) || 0 } });
+  if (!gate.ok) {
+    const refusal = { id: model.id, n: 0, status: "budget_refused", code: gate.reason };
+    onAttempt?.(refusal);
+    return { ok: false, error: { code: "budget_refused", reason: gate.reason, retryable: false, skipModel: true }, skipModel: true, attempts: [refusal], budget: { reason: gate.reason, access: gate.access } };
+  }
+  const reservation = gate.reservation;
   const idempotencyKey = crypto.randomUUID();
   const attempts = [];
   const maxAttempts = 1 + Math.max(0, Math.min(4, cfg(model, "retries")));
   for (let n = 0; n < maxAttempts; n++) {
+    if (n > 0) await countRetry(env, model, { provider });
     const ctrl = new AbortController();
     const timeoutMs = cfg(model, "timeoutMs");
     const timer = setTimeout(() => ctrl.abort(), timeoutMs);
@@ -126,11 +139,11 @@ export async function requestModel(env, model, body, { fetchImpl = fetch, onAtte
       if (res.ok) {
         const attempt = { id: model.id, n: n + 1, status: res.status, latencyMs: Date.now() - started, traceId };
         attempts.push(attempt); onAttempt?.(attempt);
-        if (body.stream) { clearTimeout(timer); return { ok: true, response: res, attempts, abort: () => ctrl.abort(), traceId }; }
+        if (body.stream) { clearTimeout(timer); return { ok: true, response: res, attempts, abort: () => ctrl.abort(), traceId, reservation }; }
         const data = await res.json().catch(() => null);
         clearTimeout(timer);
         if (!data) return { ok: false, error: { code: "invalid_json", retryable: false, skipModel: true }, attempts };
-        return { ok: true, data, attempts, traceId };
+        return { ok: true, data, attempts, traceId, reservation };
       }
       const errBody = await res.json().catch(() => null);
       failure = classifyError(res.status, errBody, res.headers);
@@ -164,6 +177,7 @@ export async function completeAcross(env, models, request, { fetchImpl = fetch }
     attempts.push(...r.attempts);
     if (!r.ok) { lastError = r.error; if (r.error.skipModel === false) return { ok: false, error: r.error.code, message: r.error.message, attempts }; continue; }
     const parsed = parseCompletion(r.data, model);
+    await settle(env, r.reservation, { actualUsd: parsed.usage?.reportedCostUsd ?? parsed.costUsd ?? null });
     if (!parsed.ok) { attempts.push({ id: model.id, status: parsed.code, reported: parsed.reported }); lastError = { code: parsed.code }; continue; }
     return { ok: true, model, parsed, attempts, traceId: r.traceId };
   }
