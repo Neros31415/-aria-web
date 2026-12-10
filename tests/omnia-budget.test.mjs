@@ -286,3 +286,91 @@ test("P5 · restart: with OMNIA_LEDGER, spend, quotas and blocks persist; withou
   assert.equal((await authorize(env, free({ id: "q", limits: { requestsPerDay: 1 } }))).reason, "quota_exhausted_daily");
   assert.ok((await budgetStatus({})).violations.includes("ledger_not_durable"));
 });
+
+// ── E1 — real cost read before rejecting a wrong identity; unknown cost never 0 ─────
+const idModel = (over) => free({ id: "fm", modelId: "vendor/fm:free", requireIdentity: true, retries: 0, ...over });
+const respond = (body, status = 200) => async () => new Response(typeof body === "string" ? body : JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+const reply1 = (model, usage) => ({ ...(model === undefined ? {} : { model }), choices: [{ message: { role: "assistant", content: "ok" } }], ...(usage ? { usage } : {}) });
+
+test("E1 · wrong identity with a positive reported cost: cost recorded (day + month), model blocked durably", async () => {
+  const env = { OMNIA_PROVIDER_KEY_A: "k", OMNIA_LEDGER: kv() };
+  const r = await completeAcross(env, [idModel()], { messages: [{ role: "user", content: "x" }] }, { fetchImpl: respond(reply1("vendor/other-paid", { prompt_tokens: 5, completion_tokens: 1, cost: 0.42 })) });
+  assert.equal(r.ok, false);
+  assert.equal(r.lastError, "model_identity_mismatch");
+  assert.deepEqual(r.attempts.at(-1), { id: "fm", status: "model_identity_mismatch", reported: "vendor/other-paid", reportedCostUsd: 0.42 });
+  const s = await budgetStatus(env);
+  assert.equal(s.today.spentUsd, 0.42);
+  assert.equal(s.month.spentUsd, 0.42);
+  assert.ok(s.recentDecisions.some((d) => d.decision === "violation" && d.reason === "model_identity_mismatch" && d.reportedUsd === 0.42 && d.costKnown === true));
+  const next = await authorize(env, idModel());
+  assert.deepEqual({ ok: next.ok, reason: next.reason, detail: next.detail }, { ok: false, reason: "model_blocked", detail: "model_identity_mismatch" });
+  resetMemoryLedger(); // restart: the block lives in the durable ledger
+  assert.equal((await authorize(env, idModel())).reason, "model_blocked");
+});
+
+test("E1 · wrong or missing identity without a reported cost: blocked, cost stays UNKNOWN (not 0)", async () => {
+  for (const model of ["vendor/other", undefined]) {
+    const env = { OMNIA_PROVIDER_KEY_A: "k", OMNIA_LEDGER: kv() };
+    await completeAcross(env, [idModel()], { messages: [{ role: "user", content: "x" }] }, { fetchImpl: respond(reply1(model, { prompt_tokens: 5, completion_tokens: 1 })) });
+    const s = await budgetStatus(env);
+    const v = s.recentDecisions.find((d) => d.decision === "violation");
+    assert.equal(v.reason, model ? "model_identity_mismatch" : "model_identity_missing");
+    assert.deepEqual({ reportedUsd: v.reportedUsd, costKnown: v.costKnown }, { reportedUsd: null, costKnown: false });
+    assert.ok(s.recentDecisions.some((d) => d.decision === "warning" && d.reason === "cost_unverified"));
+    assert.equal((await authorize(env, idModel())).reason, "model_blocked");
+  }
+});
+
+test("E1 · wrong identity on a paid model (test-only opt-in): estimate replaced by the real cost, model blocked", async () => {
+  const env = { OMNIA_PROVIDER_KEY_A: "k", ...PAID_ON, OMNIA_LEDGER: kv() };
+  await completeAcross(env, [paid({ requireIdentity: true, retries: 0 })], { messages: [{ role: "user", content: "x" }], maxTokens: 10 }, { fetchImpl: respond(reply1("vendor/other", { prompt_tokens: 5, completion_tokens: 1, cost: 0.05 })) });
+  assert.equal((await budgetStatus(env)).today.spentUsd, 0.05);
+  assert.equal((await authorize(env, paid())).reason, "model_blocked");
+});
+
+test("E1 · correct identity: no reported cost on a free model → costUsd null + 'cost_unverified'; reported 0 → clean", async () => {
+  const env = { OMNIA_PROVIDER_KEY_A: "k", OMNIA_LEDGER: kv() };
+  const unknown = await completeAcross(env, [idModel()], { messages: [{ role: "user", content: "x" }] }, { fetchImpl: respond(reply1("vendor/fm:free", { prompt_tokens: 5, completion_tokens: 1 })) });
+  assert.equal(unknown.ok, true);
+  assert.equal(unknown.parsed.costUsd, null, "an unknown cost is never reported as 0");
+  assert.ok((await budgetStatus(env)).recentDecisions.some((d) => d.reason === "cost_unverified"));
+  assert.equal((await authorize(env, idModel())).ok, true, "unknown cost alone does not block");
+  const env2 = { OMNIA_PROVIDER_KEY_A: "k", OMNIA_LEDGER: kv() };
+  const zero = await completeAcross(env2, [idModel()], { messages: [{ role: "user", content: "x" }] }, { fetchImpl: respond(reply1("vendor/fm:free", { prompt_tokens: 5, completion_tokens: 1, cost: 0 })) });
+  assert.equal(zero.parsed.costUsd, 0);
+  const s2 = await budgetStatus(env2);
+  assert.ok(!s2.recentDecisions.some((d) => d.decision === "warning" || d.decision === "violation"));
+});
+
+test("E1 · empty response carrying a cost on a free model → cost recorded and pricing block", async () => {
+  const env = { OMNIA_PROVIDER_KEY_A: "k", OMNIA_LEDGER: kv() };
+  const r = await completeAcross(env, [idModel()], { messages: [{ role: "user", content: "x" }] }, { fetchImpl: respond({ model: "vendor/fm:free", choices: [], usage: { cost: 0.1 } }) });
+  assert.equal(r.lastError, "empty_response");
+  assert.equal((await budgetStatus(env)).today.spentUsd, 0.1);
+  assert.equal((await authorize(env, idModel())).reason, "pricing_changed");
+});
+
+test("E1 · invalid JSON and network errors: no exception, no fake 0, no block", async () => {
+  for (const fetchImpl of [respond("<html>pas du json"), async () => { throw new TypeError("fetch failed"); }]) {
+    const env = { OMNIA_PROVIDER_KEY_A: "k", OMNIA_LEDGER: kv() };
+    const r = await completeAcross(env, [idModel()], { messages: [{ role: "user", content: "x" }] }, { fetchImpl });
+    assert.equal(r.ok, false);
+    const s = await budgetStatus(env);
+    assert.equal(s.today.spentUsd, 0);
+    assert.ok(!s.recentDecisions.some((d) => d.decision === "violation"));
+    assert.equal((await authorize(env, idModel())).ok, true);
+  }
+});
+
+test("E1 · through the Worker: a wrong-identity answer blocks the model for the next requests (no second provider call)", async (t) => {
+  const env = { ...reg([idModel({ id: "fm" })]), ARIA_AUTH_MODE: "legacy", ARIA_ACCESS_TOKEN: "t", ARIA_MEMORY: kv(), OMNIA_LEDGER: kv() };
+  t.mock.method(globalThis, "fetch", respond(reply1("vendor/impostor", { prompt_tokens: 5, completion_tokens: 1, cost: 0.2 })));
+  const ask = () => worker.fetch(new Request("https://w.test/chat", { method: "POST", headers: { Authorization: "Bearer t", "Content-Type": "application/json" }, body: JSON.stringify({ messages: [{ role: "user", content: "x" }] }) }), env);
+  assert.equal((await ask()).status, 502);
+  assert.equal(globalThis.fetch.mock.calls.length, 1);
+  const second = await ask();
+  assert.equal(second.status, 502);
+  assert.match(await second.text(), /budget_refused/);
+  assert.equal(globalThis.fetch.mock.calls.length, 1, "the blocked model was not called again");
+  assert.equal((await budgetStatus(env)).today.spentUsd, 0.2);
+});

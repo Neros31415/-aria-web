@@ -64,11 +64,16 @@ export function normalizeUsage(u) {
   };
 }
 
-/** Cost in USD: provider-reported when present, else registry pricing (per 1M tokens; cached input discounted). */
+/**
+ * Cost in USD: provider-reported when present, else computed from a non-zero registry price
+ * (per 1M tokens; cached input discounted). Returns null when the cost is unknown: a declared
+ * price of zero is an assumption, not a measurement, so it never turns an unknown cost into 0.
+ */
 export function costOf(usage, pricing) {
   if (!usage) return null;
   if (usage.reportedCostUsd != null) return +usage.reportedCostUsd.toFixed(6);
   if (!pricing || !Number.isFinite(pricing.inputUsdPerM) || !Number.isFinite(pricing.outputUsdPerM)) return null;
+  if (pricing.inputUsdPerM === 0 && pricing.outputUsdPerM === 0 && !(pricing.cachedInputUsdPerM > 0)) return null;
   const cachedRate = Number.isFinite(pricing.cachedInputUsdPerM) ? pricing.cachedInputUsdPerM : pricing.inputUsdPerM;
   const fresh = Math.max(0, usage.input - usage.cached);
   return +((fresh * pricing.inputUsdPerM + usage.cached * cachedRate + usage.output * pricing.outputUsdPerM) / 1e6).toFixed(6);
@@ -78,14 +83,16 @@ export function costOf(usage, pricing) {
 export function parseCompletion(data, model) {
   const choice = data?.choices?.[0];
   const msg = choice?.message;
-  if (!msg) return { ok: false, code: "empty_response" };
+  // Usage (and the provider-reported cost) is read BEFORE any rejection, so a refused
+  // response is still accounted for.
+  const usage = normalizeUsage(data?.usage);
+  if (!msg) return { ok: false, code: "empty_response", usage };
   const identity = identityMatches(data.model, model);
-  if (identity) return { ok: false, code: identity, reported: typeof data.model === "string" ? data.model.slice(0, 120) : null };
+  if (identity) return { ok: false, code: identity, reported: typeof data.model === "string" ? data.model.slice(0, 120) : null, usage };
   const toolCalls = (Array.isArray(msg.tool_calls) ? msg.tool_calls : [])
     .filter((c) => c && (c.type === undefined || c.type === "function") && typeof c.function?.name === "string")
     .map((c, i) => ({ id: String(c.id || "call_" + i).slice(0, 64), name: c.function.name.slice(0, 64), arguments: typeof c.function.arguments === "string" ? c.function.arguments : JSON.stringify(c.function.arguments ?? {}) }));
   const reasoning = typeof msg.reasoning_content === "string" ? msg.reasoning_content : typeof msg.reasoning === "string" ? msg.reasoning : null;
-  const usage = normalizeUsage(data.usage);
   return { ok: true, content: typeof msg.content === "string" ? msg.content : null, toolCalls, reasoning, finishReason: choice.finish_reason || null, usage, costUsd: costOf(usage, model.pricing), reportedModel: data.model || null };
 }
 
@@ -186,8 +193,12 @@ export async function completeAcross(env, models, request, { fetchImpl = fetch }
     attempts.push(...r.attempts);
     if (!r.ok) { lastError = r.error; if (r.error.skipModel === false) return { ok: false, error: r.error.code, message: r.error.message, attempts }; continue; }
     const parsed = parseCompletion(r.data, model);
-    await settle(env, r.reservation, { actualUsd: parsed.usage?.reportedCostUsd ?? parsed.costUsd ?? null });
-    if (!parsed.ok) { attempts.push({ id: model.id, status: parsed.code, reported: parsed.reported }); lastError = { code: parsed.code }; continue; }
+    // Real cost first (null = unknown, never assumed 0), then the verdict. A response from the
+    // wrong model (or without identity) blocks this model durably, with whatever cost it reported.
+    const actualUsd = costOf(parsed.usage, model.pricing);
+    const violation = !parsed.ok && /^model_identity/.test(parsed.code) ? parsed.code : null;
+    await settle(env, r.reservation, { actualUsd, violation, reportedModel: parsed.reported ?? null });
+    if (!parsed.ok) { attempts.push({ id: model.id, status: parsed.code, reported: parsed.reported, reportedCostUsd: parsed.usage?.reportedCostUsd ?? null }); lastError = { code: parsed.code }; continue; }
     return { ok: true, model, parsed, attempts, traceId: r.traceId };
   }
   return { ok: false, error: models.length ? "compliant_models_unavailable" : "no_compliant_model", lastError: lastError?.code || null, attempts };

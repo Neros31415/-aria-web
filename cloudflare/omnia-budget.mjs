@@ -178,7 +178,7 @@ export async function authorize(env, model, { provider, estimate = {}, now = new
       const issues = policyIssues(model, env, provider, now);
       if (issues.length) return deny(issues[0], { issues });
       const blocked = await ledger.get("budget:blocked:" + model.id);
-      if (blocked?.reason) return deny("pricing_changed", { detail: blocked.reason });
+      if (blocked?.reason) return deny(blocked.reason === "reported_cost_on_free_model" ? "pricing_changed" : "model_blocked", { detail: blocked.reason });
       const day = dayKey(now), month = monthKey(now);
       const dayRec = (await ledger.get("budget:day:" + day)) || { spentUsd: 0, requests: {}, providers: {} };
       // Quotas (free tiers): per model and per provider, per day; per minute per isolate.
@@ -219,24 +219,37 @@ export async function authorize(env, model, { provider, estimate = {}, now = new
 }
 
 /**
- * Settle a reservation with the actual cost. A free/local model that reports a
- * non-zero cost is blocked until a human re-verifies its pricing.
+ * Settle a reservation with the actual cost.
+ *   actualUsd  real cost (provider-reported or computed from a non-zero price); null = unknown.
+ *              An unknown cost is journaled as such, never recorded as 0.
+ *   violation  non-conformity of the response (e.g. model_identity_mismatch): the model is
+ *              blocked durably, and its reported cost (if any) is still recorded.
+ * A free/local model that reports a non-zero cost is blocked until a human re-verifies its pricing.
  */
-export async function settle(env, reservation, { actualUsd = null, now = new Date() } = {}) {
+export async function settle(env, reservation, { actualUsd = null, violation = null, reportedModel = null, now = new Date() } = {}) {
   if (!reservation) return;
   const ledger = ledgerFor(env);
+  const known = Number.isFinite(actualUsd) && actualUsd >= 0;
   return serialize(async () => {
     const free = reservation.access === "FREE_PERMANENT" || reservation.access === "LOCAL";
-    if (free && Number.isFinite(actualUsd) && actualUsd > 0) {
-      await ledger.put("budget:blocked:" + reservation.modelId, { reason: "reported_cost_on_free_model", reportedUsd: actualUsd, at: now.toISOString() });
-      const key = "budget:day:" + reservation.day;
-      const rec = (await ledger.get(key)) || { spentUsd: 0, requests: {}, providers: {} };
-      rec.spentUsd = +(rec.spentUsd + actualUsd).toFixed(6);
-      await ledger.put(key, rec);
-      await log(ledger, now, { decision: "violation", reason: "pricing_changed", model: reservation.modelId, reportedUsd: actualUsd });
+    const unexpected = free && known && actualUsd > 0;
+    if (violation || unexpected) {
+      const reason = violation || "reported_cost_on_free_model";
+      await ledger.put("budget:blocked:" + reservation.modelId, { reason, reportedUsd: known ? actualUsd : null, costKnown: known, reportedModel: typeof reportedModel === "string" ? reportedModel.slice(0, 120) : null, at: now.toISOString() });
+      await log(ledger, now, { decision: "violation", reason: violation || "pricing_changed", model: reservation.modelId, reportedUsd: known ? actualUsd : null, costKnown: known });
+    }
+    if (!known) await log(ledger, now, { decision: "warning", reason: "cost_unverified", model: reservation.modelId, access: reservation.access });
+    if (free) {
+      if (unexpected) {
+        for (const k of ["budget:day:" + reservation.day, "budget:month:" + reservation.month]) {
+          const rec = (await ledger.get(k)) || { spentUsd: 0, requests: {}, providers: {} };
+          rec.spentUsd = +(rec.spentUsd + actualUsd).toFixed(6);
+          await ledger.put(k, rec);
+        }
+      }
       return;
     }
-    if (!free && Number.isFinite(actualUsd) && actualUsd !== reservation.estimateUsd) {
+    if (known && actualUsd !== reservation.estimateUsd) {
       const delta = actualUsd - reservation.estimateUsd;
       for (const k of ["budget:day:" + reservation.day, "budget:month:" + reservation.month]) {
         const rec = (await ledger.get(k)) || { spentUsd: 0, requests: {}, providers: {} };

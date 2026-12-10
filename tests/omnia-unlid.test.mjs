@@ -277,6 +277,10 @@ test("streaming identity mismatch on the first chunk is rejected before any text
 import { probe } from "../scripts/omnia-unlid-probe.mjs";
 import { smoke } from "../scripts/omnia-smoke.mjs";
 
+// OpenRouter GET /key, mocked: explicit credit limit of 0 (the only value accepted by default).
+const ZERO_LIMIT_KEY = { data: { label: "omnia-probe", limit: 0, limit_remaining: 0, limit_reset: null, usage: 0, is_free_tier: true } };
+const withKey = (inner, key = ZERO_LIMIT_KEY, status = 200) => (e, res) => (e.path === "/v1/key" ? reply(res, key, status) : inner(e, res));
+
 const realisticUnlid = (e, res) => {
   if (e.path === "/v1/models") return reply(res, { object: "list", data: [{ id: MODEL_ID, supports_tools: true, context_length: 1048576, available: true }] });
   const b = e.body;
@@ -346,7 +350,7 @@ test("probe: Unlid (PAID) is blocked by the Budget Guard without an explicit opt
 
 test("probe: OpenRouter free target runs without any budget opt-in; tool calling not declared → INFO, not FAIL", async () => {
   // same OpenAI-compatible wire format, mocked; the catalog publishes an OpenRouter-style zero price
-  handler = (e, res) => e.path === "/v1/models" ? reply(res, { data: [{ id: MODEL_ID, pricing: { prompt: "0", completion: "0", request: "0" } }] }) : realisticUnlid(e, res);
+  handler = withKey((e, res) => e.path === "/v1/models" ? reply(res, { data: [{ id: MODEL_ID, pricing: { prompt: "0", completion: "0", request: "0" } }] }) : realisticUnlid(e, res));
   const lines = [];
   const out = await probe({ provider: "openrouter", baseUrl: base + "/v1", key: KEY, modelId: MODEL_ID, log: (l) => lines.push(l), timeoutMs: 2000 });
   assert.equal(out.ok, true, lines.join("\n"));
@@ -354,42 +358,113 @@ test("probe: OpenRouter free target runs without any budget opt-in; tool calling
   assert.deepEqual({ ok: tool.ok, blocking: tool.blocking }, { ok: false, blocking: false });
   assert.ok(requests.length > 0);
   assert.ok(out.results.find((r) => r.name === "free price confirmed by provider catalog").ok);
+  assert.ok(out.results.find((r) => r.name === "key credit limit verified").ok);
+  assert.equal(requests[0].path, "/v1/key", "the key limit is checked before anything else");
   assert.doesNotMatch(lines.join("\n"), new RegExp(KEY));
 });
 
 test("probe: a 'free' target whose catalog shows a price (or no price) is blocked before any inference", async () => {
   for (const pricing of [{ prompt: "0.0000002", completion: "0.0000009" }, undefined, { prompt: "0", completion: "0", image: "0.001" }]) {
     requests = [];
-    handler = (e, res) => e.path === "/v1/models" ? reply(res, { data: [{ id: MODEL_ID, ...(pricing ? { pricing } : {}) }] }) : realisticUnlid(e, res);
+    handler = withKey((e, res) => e.path === "/v1/models" ? reply(res, { data: [{ id: MODEL_ID, ...(pricing ? { pricing } : {}) }] }) : realisticUnlid(e, res));
     const out = await probe({ provider: "openrouter", baseUrl: base + "/v1", key: KEY, modelId: MODEL_ID, log: () => {}, timeoutMs: 2000 });
     assert.deepEqual({ blocked: out.blocked, reason: out.reason }, { blocked: true, reason: "free_pricing_unconfirmed" }, JSON.stringify(pricing));
-    assert.deepEqual(requests.map((r) => r.path), ["/v1/models"], "only the (free) catalog was read; no completion sent");
+    assert.deepEqual(requests.map((r) => r.path), ["/v1/key", "/v1/models"], "only metadata was read; no completion sent");
   }
 });
 
 test("probe --single (cycle B): one catalog read + exactly ONE inference request, no retry; cost must be reported as 0", async () => {
   const freeCatalog = (e, res) => { if (e.path !== "/v1/models") return false; reply(res, { data: [{ id: MODEL_ID, pricing: { prompt: "0", completion: "0" } }] }); return true; };
-  handler = (e, res) => freeCatalog(e, res) || reply(res, completion("OK", { usage: { prompt_tokens: 9, completion_tokens: 1, cost: 0 } }));
+  handler = withKey((e, res) => freeCatalog(e, res) || reply(res, completion("OK", { usage: { prompt_tokens: 9, completion_tokens: 1, cost: 0 } })));
   const lines = [];
   const out = await probe({ provider: "openrouter", single: true, baseUrl: base + "/v1", key: KEY, modelId: MODEL_ID, log: (l) => lines.push(l), timeoutMs: 2000 });
   assert.equal(out.ok, true, lines.join("\n"));
-  assert.deepEqual(requests.map((r) => r.path), ["/v1/models", "/v1/chat/completions"]);
-  assert.equal(requests[1].body.stream, false);
-  assert.equal(requests[1].body.max_tokens, 16);
-  assert.equal(requests[1].body.tools, undefined);
+  assert.deepEqual(requests.map((r) => r.path), ["/v1/key", "/v1/models", "/v1/chat/completions"]);
+  assert.equal(requests[2].body.stream, false);
+  assert.equal(requests[2].body.max_tokens, 16);
+  assert.equal(requests[2].body.tools, undefined);
   // a failing provider is NOT retried in single mode
   requests = [];
-  handler = (e, res) => freeCatalog(e, res) || reply(res, { error: { message: "busy" } }, 503);
+  handler = withKey((e, res) => freeCatalog(e, res) || reply(res, { error: { message: "busy" } }, 503));
   const failed = await probe({ provider: "openrouter", single: true, baseUrl: base + "/v1", key: KEY, modelId: MODEL_ID, log: () => {}, timeoutMs: 2000 });
   assert.equal(failed.ok, false);
   assert.equal(requests.filter((r) => r.path === "/v1/chat/completions").length, 1);
   // a non-zero or missing reported cost fails the probe
   for (const usage of [{ prompt_tokens: 9, completion_tokens: 1, cost: 0.00002 }, { prompt_tokens: 9, completion_tokens: 1 }]) {
     requests = [];
-    handler = (e, res) => freeCatalog(e, res) || reply(res, completion("OK", { usage }));
+    handler = withKey((e, res) => freeCatalog(e, res) || reply(res, completion("OK", { usage })));
     const r = await probe({ provider: "openrouter", single: true, baseUrl: base + "/v1", key: KEY, modelId: MODEL_ID, log: () => {}, timeoutMs: 2000 });
     assert.equal(r.ok, false, JSON.stringify(usage));
     assert.equal(r.results.find((x) => x.name === "reported cost is exactly 0").ok, false);
+  }
+});
+
+// ── E2 — key credit limit verified BEFORE any inference (mocked OpenRouter) ─────────
+const freeModels = (e, res) => reply(res, { data: [{ id: MODEL_ID, pricing: { prompt: "0", completion: "0" } }] });
+const orProbe = (extra = {}) => probe({ provider: "openrouter", single: true, baseUrl: base + "/v1", key: KEY, modelId: MODEL_ID, timeoutMs: 2000, ...extra });
+
+test("E2: every missing, ambiguous, incorrect or unverifiable key limit blocks the probe — zero inference, key never printed", async () => {
+  const cases = [
+    [{ data: { limit: null, limit_remaining: null, usage: 0 } }, 200, "key_limit_absent"],
+    [{ data: { usage: 0 } }, 200, "key_limit_absent"],
+    [{ data: { limit: "0", limit_remaining: 0 } }, 200, "key_limit_ambiguous"],
+    [{ data: { limit: -1, limit_remaining: 0 } }, 200, "key_limit_ambiguous"],
+    [{ data: { limit: 0 } }, 200, "key_limit_ambiguous"],
+    [{ data: { limit: 0.5, limit_remaining: 0.8 } }, 200, "key_limit_ambiguous"],
+    [{ data: { limit: 0, limit_remaining: "0" } }, 200, "key_limit_ambiguous"],
+    [{ data: { limit: 5, limit_remaining: 5 } }, 200, "key_limit_too_high"],
+    [{ data: null }, 200, "key_limit_unverifiable"],
+    [{ data: [] }, 200, "key_limit_unverifiable"],
+    [{ error: { message: "No auth credentials found" } }, 401, "key_limit_unverifiable"],
+    [{ error: { message: "boom" } }, 500, "key_limit_unverifiable"]
+  ];
+  for (const [key, status, reason] of cases) {
+    requests = [];
+    handler = withKey(freeModels, key, status);
+    const lines = [];
+    const out = await orProbe({ log: (l) => lines.push(l) });
+    assert.deepEqual({ blocked: out.blocked, reason: out.reason }, { blocked: true, reason }, JSON.stringify(key));
+    assert.deepEqual(requests.map((r) => r.path), ["/v1/key"], "nothing but /key was contacted: " + JSON.stringify(key));
+    assert.doesNotMatch(lines.join("\n"), new RegExp(KEY));
+  }
+  // invalid JSON body
+  requests = [];
+  handler = (e, res) => { if (e.path === "/v1/key") { res.writeHead(200, { "Content-Type": "application/json" }); return res.end("{pas du json"); } freeModels(e, res); };
+  assert.equal((await orProbe({ log: () => {} })).reason, "key_limit_unverifiable");
+  assert.deepEqual(requests.map((r) => r.path), ["/v1/key"]);
+});
+
+test("E2: network error or timeout on /key fails closed with no other request", async () => {
+  const seen = [];
+  const out = await probe({ provider: "openrouter", single: true, baseUrl: "https://openrouter.invalid/api/v1", key: KEY, modelId: MODEL_ID, log: () => {}, timeoutMs: 2000,
+    fetchImpl: async (u) => { seen.push(String(u)); throw new TypeError("fetch failed"); } });
+  assert.deepEqual({ blocked: out.blocked, reason: out.reason }, { blocked: true, reason: "key_limit_unverifiable" });
+  assert.deepEqual(seen, ["https://openrouter.invalid/api/v1/key"]);
+});
+
+test("E2: the accepted maximum is 0 by default, configurable up to 1 USD; invalid settings fall back to 0", async () => {
+  const run = async (limit, maxKeyLimitUsd) => { requests = []; handler = withKey((e, res) => e.path === "/v1/models" ? freeModels(e, res) : reply(res, completion("OK", { usage: { prompt_tokens: 9, completion_tokens: 1, cost: 0 } })), { data: { limit, limit_remaining: limit } }); return orProbe({ log: () => {}, maxKeyLimitUsd }); };
+  assert.equal((await run(0.01)).reason, "key_limit_too_high", "default max is 0");
+  const allowed = await run(0.01, "0.01");
+  assert.equal(allowed.ok, true);
+  assert.deepEqual(requests.map((r) => r.path), ["/v1/key", "/v1/models", "/v1/chat/completions"]);
+  assert.equal((await run(5, "50")).reason, "key_limit_too_high", "max capped at 1 USD");
+  assert.equal((await run(0.01, "beaucoup")).reason, "key_limit_too_high", "invalid max → 0");
+  assert.equal((await run(0.01, "-3")).reason, "key_limit_too_high");
+});
+
+test("E1 (probe): a rejected response still reports the cost it carried — never 'absent' or 0 by assumption", async () => {
+  for (const [usage, expected] of [[{ prompt_tokens: 9, completion_tokens: 1, cost: 0.3 }, /coût renvoyé : 0\.3/], [{ prompt_tokens: 9, completion_tokens: 1 }, /coût renvoyé : non renvoyé/]]) {
+    requests = [];
+    handler = withKey((e, res) => e.path === "/v1/models" ? freeModels(e, res) : reply(res, completion("OK", { model: "other/paid-model", usage })));
+    const out = await orProbe({ log: () => {} });
+    assert.equal(out.ok, false);
+    const identity = out.results.find((r) => r.name === "single completion + strict identity");
+    assert.match(identity.detail, /model_identity_mismatch \(modèle renvoyé : other\/paid-model\)/);
+    const cost = out.results.find((r) => r.name === "reported cost is exactly 0");
+    assert.equal(cost.ok, false);
+    assert.match(cost.detail, expected);
+    assert.equal(requests.filter((r) => r.path === "/v1/chat/completions").length, 1, "still exactly one inference, no retry, no fallback");
   }
 });
 

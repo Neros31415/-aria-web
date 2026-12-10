@@ -25,8 +25,8 @@ test("streams text deltas with route metadata and usage", async () => {
   assert.deepEqual(events.map((e) => e.event), ["route", "delta", "delta", "done"]);
   assert.equal(events[0].data.model.id, "a");
   assert.equal(events.filter((e) => e.event === "delta").map((e) => e.data.text).join(""), "Bonjour");
-  // The fixture is a FREE_PERMANENT model priced at 0: its cost is known to be 0 (not unknown).
-  assert.deepEqual(events.at(-1).data.usage, { input: 5, output: 2, cached: 0, reasoning: 0, costUsd: 0 });
+  // FREE_PERMANENT model priced at 0 that reports NO cost: the cost is unknown (null), never assumed 0 (E1).
+  assert.deepEqual(events.at(-1).data.usage, { input: 5, output: 2, cached: 0, reasoning: 0, costUsd: null });
   assert.equal(events[0].data.selection, "auto");
 });
 

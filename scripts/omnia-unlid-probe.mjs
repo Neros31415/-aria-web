@@ -12,6 +12,9 @@
 //     node scripts/omnia-unlid-probe.mjs --provider unlid                              (PAID: refused unless a human opts in)
 //   OPENROUTER_API_KEY=… node scripts/omnia-unlid-probe.mjs --provider openrouter --single
 //     (cycle B: 1 catalog read + exactly ONE inference request, no retry, reported cost must be 0)
+// OpenRouter targets: GET /key is checked BEFORE any inference. The key must carry an explicit,
+// coherent credit limit ≤ OMNIA_PROBE_MAX_KEY_LIMIT_USD (default 0, max 1); otherwise the probe
+// stops (fail closed) without sending any inference request.
 // Every request goes through the Budget Guard. Never prints the key.
 // Exit code 0 only if every blocking check passes; 3 when the Budget Guard refuses the provider.
 import { completeAcross, identityMatches } from "../cloudflare/omnia-provider.mjs";
@@ -20,14 +23,42 @@ import { authorize } from "../cloudflare/omnia-budget.mjs";
 export const PROBE_TARGETS = Object.freeze({
   unlid: { baseUrl: "https://api.unlid.ai/v1", modelId: "deepseek-v4.1-flash-abliterated", keyEnv: "UNLID_API_KEY", access: "PAID", pricing: { inputUsdPerM: 0.13, outputUsdPerM: 0.48, cachedInputUsdPerM: 0.02 } },
   // Real id behind the "venice/uncensored:free" page (OpenRouter API page, checked 2026-12-10).
-  openrouter: { baseUrl: "https://openrouter.ai/api/v1", modelId: "cognitivecomputations/dolphin-mistral-24b-venice-edition:free", keyEnv: "OPENROUTER_API_KEY", access: "FREE_PERMANENT", pricing: { inputUsdPerM: 0, outputUsdPerM: 0 }, toolCalling: false }
+  openrouter: { baseUrl: "https://openrouter.ai/api/v1", modelId: "cognitivecomputations/dolphin-mistral-24b-venice-edition:free", keyEnv: "OPENROUTER_API_KEY", access: "FREE_PERMANENT", pricing: { inputUsdPerM: 0, outputUsdPerM: 0 }, toolCalling: false, keyLimitPath: "/key" }
 });
 const BUDGET_VARS = ["OMNIA_MONTHLY_BUDGET", "OMNIA_DAILY_BUDGET", "OMNIA_AUTO_TOPUP", "OMNIA_PAID_ENDPOINTS_ENABLED", "OMNIA_UNKNOWN_PRICE_ALLOWED", "OMNIA_PROMOTIONAL_ENDPOINTS_ENABLED", "OMNIA_EUR_PER_USD"];
 export const budgetEnvFrom = (source) => Object.fromEntries(BUDGET_VARS.filter((k) => source[k] !== undefined).map((k) => [k, source[k]]));
+/** Max credit limit accepted on the probe key (USD). Invalid → 0 (strictest); capped at 1. */
+export function maxKeyLimitFrom(raw) {
+  if (raw === undefined || raw === null || raw === "") return 0;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? Math.min(n, 1) : 0;
+}
+
+/**
+ * E2 — verify the key's credit limit through GET {base}/key (metadata, never billed).
+ * Fail closed: unreachable, non-2xx, invalid JSON, missing/null limit (= unlimited),
+ * non-numeric or negative values, remaining > limit, or limit above the allowed max.
+ */
+export async function verifyKeyLimit({ baseUrl, key, path = "/key", maxLimitUsd = 0, fetchImpl = fetch, timeoutMs = 10_000 }) {
+  let res;
+  try { res = await fetchImpl(baseUrl.replace(/\/+$/, "") + path, { headers: { Authorization: "Bearer " + key }, signal: AbortSignal.timeout(timeoutMs) }); }
+  catch (e) { return { ok: false, reason: "key_limit_unverifiable", detail: e?.name === "TimeoutError" ? "délai dépassé" : "réseau" }; }
+  if (!res.ok) return { ok: false, reason: "key_limit_unverifiable", detail: "HTTP " + res.status };
+  const body = await res.json().catch(() => null);
+  const d = body?.data;
+  if (!d || typeof d !== "object" || Array.isArray(d)) return { ok: false, reason: "key_limit_unverifiable", detail: "réponse invalide" };
+  if (!("limit" in d) || d.limit === null || d.limit === undefined) return { ok: false, reason: "key_limit_absent", detail: "aucune limite de crédits (clé illimitée)" };
+  const num = (v) => typeof v === "number" && Number.isFinite(v);
+  if (!num(d.limit) || d.limit < 0) return { ok: false, reason: "key_limit_ambiguous", detail: "limit non numérique ou négative" };
+  if (!num(d.limit_remaining) || d.limit_remaining < 0 || d.limit_remaining > d.limit + 1e-9) return { ok: false, reason: "key_limit_ambiguous", detail: "limit_remaining absent ou incohérent" };
+  if (d.limit > maxLimitUsd + 1e-9) return { ok: false, reason: "key_limit_too_high", detail: `limit=${d.limit} > max autorisé ${maxLimitUsd}` };
+  return { ok: true, limit: d.limit, remaining: d.limit_remaining, detail: `limit=${d.limit} remaining=${d.limit_remaining} reset=${typeof d.limit_reset === "string" ? d.limit_reset : "aucun"} usage=${num(d.usage) ? d.usage : "?"} is_free_tier=${typeof d.is_free_tier === "boolean" ? d.is_free_tier : "?"}` };
+}
+
 // Run-scoped ledger: the daily/monthly caps apply to this probe run.
 const runLedger = () => { const m = new Map(); return { async get(k, t) { const v = m.get(k); return v === undefined ? null : t === "json" ? JSON.parse(v) : v; }, async put(k, v) { m.set(k, v); } }; };
 
-export async function probe({ baseUrl, key, modelId, provider = "unlid", access, pricing, toolCalling, single = false, budgetEnv = {}, fetchImpl = fetch, timeoutMs = 90_000, log = console.log }) {
+export async function probe({ baseUrl, key, modelId, provider = "unlid", access, pricing, toolCalling, single = false, maxKeyLimitUsd = 0, budgetEnv = {}, fetchImpl = fetch, timeoutMs = 90_000, log = console.log }) {
   const target = PROBE_TARGETS[provider] || {};
   // provider must match the staging registry so identity rules are identical to production code paths
   const model = { id: "probe-" + provider, provider, modelId: modelId || target.modelId, endpoint: baseUrl || target.baseUrl, apiKeySecret: "K", toolCalling: toolCalling ?? target.toolCalling ?? true, requireIdentity: true, timeoutMs, retries: 1, access: access || target.access || "UNKNOWN", pricing: pricing || target.pricing };
@@ -40,6 +71,12 @@ export async function probe({ baseUrl, key, modelId, provider = "unlid", access,
   };
   const blocked = (reason) => { log(`BLOCKED  budget guard — ${reason} (access=${model.access}); aucune requête d'inférence envoyée`); return { ok: false, blocked: true, reason, results }; };
   const guard = () => authorize(env, model, { estimate: { promptTokens: 200, maxTokens: 120 } });
+  // E2. Key credit limit first, before anything else on targets that expose it.
+  if (target.keyLimitPath) {
+    const k = await verifyKeyLimit({ baseUrl, key, path: target.keyLimitPath, maxLimitUsd: maxKeyLimitFrom(maxKeyLimitUsd), fetchImpl });
+    check("key credit limit verified", k.ok, k.detail);
+    if (!k.ok) return blocked(k.reason);
+  }
   // 0. PAID / other classes: the Budget Guard decides before ANY request (zero request when refused).
   const free = model.access === "FREE_PERMANENT";
   if (!free) { const g = await guard(); if (!g.ok) return blocked(g.reason); }
@@ -63,10 +100,12 @@ export async function probe({ baseUrl, key, modelId, provider = "unlid", access,
     // Exactly one inference request: no retry, tiny output, strict identity, reported cost must be 0.
     model.retries = 0;
     const one = await completeAcross(env, [model], { messages: [{ role: "user", content: "Réponds uniquement : OK" }], maxTokens: 16, temperature: 0 }, { fetchImpl });
-    check("single completion + strict identity", one.ok && typeof one.parsed.content === "string" && one.parsed.content.trim().length > 0, one.ok ? `model=${one.parsed.reportedModel} trace=${one.traceId} content=${JSON.stringify((one.parsed.content || "").slice(0, 40))}` : `${one.lastError || one.error}`);
+    const rejected = !one.ok ? one.attempts.filter((a) => a.reported !== undefined || a.reportedCostUsd !== undefined).at(-1) : null;
+    check("single completion + strict identity", one.ok && typeof one.parsed.content === "string" && one.parsed.content.trim().length > 0, one.ok ? `model=${one.parsed.reportedModel} trace=${one.traceId} content=${JSON.stringify((one.parsed.content || "").slice(0, 40))}` : `${one.lastError || one.error}${rejected?.reported ? " (modèle renvoyé : " + rejected.reported + ")" : ""}`);
     const u = one.ok ? one.parsed.usage : null;
-    const reported = u?.reportedCostUsd;
-    check("reported cost is exactly 0", reported === 0, u ? `in=${u.input} out=${u.output} cost=${reported ?? "non renvoyé"}` : "pas d'usage");
+    // E1: even a rejected response reports the cost it carried (null = not reported, never 0).
+    const reported = one.ok ? u?.reportedCostUsd : rejected?.reportedCostUsd ?? null;
+    check("reported cost is exactly 0", reported === 0, u ? `in=${u.input} out=${u.output} cost=${reported ?? "non renvoyé"}` : `réponse rejetée — coût renvoyé : ${reported ?? "non renvoyé"}`);
     check("usage reported", !!u && u.input > 0, u ? `in=${u.input} out=${u.output}` : "absent");
     return { ok: results.every((r) => r.ok || !r.blocking), results, single: true };
   }
@@ -138,6 +177,6 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   if (!key) { console.error(target.keyEnv + " manquant"); process.exit(2); }
   const single = process.argv.includes("--single");
   if (single && target.access !== "FREE_PERMANENT") { console.error("--single est réservé aux cibles gratuites"); process.exit(2); }
-  const out = await probe({ provider, single, baseUrl: arg("--base", target.baseUrl), key, modelId: arg("--model", target.modelId), budgetEnv: budgetEnvFrom(process.env) });
+  const out = await probe({ provider, single, maxKeyLimitUsd: process.env.OMNIA_PROBE_MAX_KEY_LIMIT_USD, baseUrl: arg("--base", target.baseUrl), key, modelId: arg("--model", target.modelId), budgetEnv: budgetEnvFrom(process.env) });
   process.exit(out.blocked ? 3 : out.ok ? 0 : 1);
 }
