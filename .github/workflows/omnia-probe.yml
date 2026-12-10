@@ -49,13 +49,13 @@ jobs:
             exit 2
           fi
           echo "OPENROUTER_API_KEY: présent" | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Probe OpenRouter free model (FREE_PERMANENT, budget 0)
+      - name: Probe OpenRouter free model — 1 catalog read + exactly 1 inference request (FREE_PERMANENT, budget 0)
         env:
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
         run: |
           echo '```' >> "$GITHUB_STEP_SUMMARY"
           status=0
-          node scripts/omnia-unlid-probe.mjs --provider openrouter 2>&1 | tee -a "$GITHUB_STEP_SUMMARY" || status=$?
+          node scripts/omnia-unlid-probe.mjs --provider openrouter --single 2>&1 | tee -a "$GITHUB_STEP_SUMMARY" || status=$?
           echo '```' >> "$GITHUB_STEP_SUMMARY"
           exit $status
 
