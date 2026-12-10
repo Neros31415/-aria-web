@@ -1,3 +1,5 @@
+> **Cycle A (2026-12-10) — Unlid désactivé par défaut.** Budget global 0 € : Unlid est classé `PAID` et son fournisseur est `enabled: false` dans `wrangler.omnia-staging.json`. Son adaptateur, ses tests et cette procédure sont conservés. La sonde réelle Unlid est refusée par le Budget Guard (`BLOCKED paid_endpoints_disabled`, aucune requête envoyée) tant qu'un humain n'a pas défini les variables `OMNIA_UNLID_PROBE_AUTHORIZED=true` et `OMNIA_PROBE_BUDGET_EUR` (voir `.github/workflows/omnia-probe.yml`). Le workflow `omnia-staging.yml` (probe/deploy) reste inutilisable : il n'est pas sur `main`, et sa sonde Unlid serait bloquée. Voir `docs/OMNIA-CYCLE-A.md`.
+
 # OMNIA — Unlid on staging (cycle 4)
 
 Status: **prepared, not deployed.** Production (`aria-brain`) is never targeted.

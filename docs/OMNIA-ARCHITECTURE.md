@@ -97,3 +97,11 @@ Implemented adapters: OpenAI-compatible images / transcriptions / speech. Others
 
 # Map
 GLB writer (`omnia/glb.js`), 3×3 relief tiles, IndexedDB session (`omnia/store.js`), touch gestures (pinch/twist, double-tap, long-press).
+
+---
+
+# Cycle A — Budget Guard, Provider Manager, pinned selection (branch `omnia/cycle-a`)
+See `docs/OMNIA-CYCLE-A.md` (architecture, rules, statuses, risks) and `docs/OMNIA-CYCLE-A-AUDIT.md` (audit).
+Every provider call is checked twice: by class in the registry (`complianceIssues` → `policyIssues`) and by
+`authorize()` inside the transport right before the network. Default budget is 0 €: only FREE_PERMANENT
+(declared zero price) and LOCAL (loopback) endpoints can be called.

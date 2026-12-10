@@ -4,7 +4,7 @@ Statuses: PLANNED · IN DEVELOPMENT · IMPLEMENTED · TESTED · VERIFIED · BLOC
 TESTED = automated test observed passing (Node unit tests and/or headless Chrome, iPhone 393×852 viewport, mocked providers).
 VERIFIED = working against real providers on a physical iPhone. **Nothing is VERIFIED yet.**
 
-Last update: 2026-12-09 — cycle 4, branch `omnia/cycle-4` (← cycle-3 ← cycle-2 ← foundation).
+Last update: 2026-12-10 — cycle A, branch `omnia/cycle-a` (← cycle-4.1-probe ← cycle-4.1 ← cycle-4 …). Cycle A statuses use NOT_IMPLEMENTED · IMPLEMENTED · SIMULATED · PROVIDER_CONNECTED · REAL_TEST_PASSED · VALIDATED.
 
 ## Intelligence (server — `cloudflare/`)
 | Feature | Module | Status | Evidence | Limits / blockers | Next |
@@ -90,7 +90,21 @@ Last update: 2026-12-09 — cycle 4, branch `omnia/cycle-4` (← cycle-3 ← cyc
 | Strict identity (exact id / explicit aliases, missing identity rejected) | TESTED | unit + HTTP + streaming first chunk | Real echo string unconfirmed | Probe |
 | Native tool_calls, tool results round-trip, multi-step | TESTED | requests inspected on the mock | — | — |
 | Usage + cost (cached/reasoning tokens, provider-reported cost wins) and per-run cost budget | TESTED | cost arithmetic + cost_budget_exhausted | Prices are config, re-check | — |
-| Unlid model connected on staging | BLOCKED | — | Needs API key, KV `OMNIA_RUNS`, GitHub secrets, explicit authorization | `docs/OMNIA-STAGING-UNLID.md` |
+| Unlid model connected on staging | BLOCKED → **disabled (cycle A)** | — | PAID under a 0 € budget; provider `enabled:false` | Human spending decision |
+
+## Cycle A — financial safety & multi-provider foundation (`docs/OMNIA-CYCLE-A.md`)
+| Feature | Status | Evidence | Limits |
+|---|---|---|---|
+| Budget Guard (0 € default, server-side, fail-closed) | IMPLEMENTED | `tests/omnia-budget.test.mjs` (unit + Worker/transport/agents/media paths) | per-isolate lock; KV eventual consistency |
+| Access classes FREE_PERMANENT / FREE_TRIAL / PAID / LOCAL / UNKNOWN | IMPLEMENTED | idem | — |
+| Free-tier quotas, tariff-change detection, decision journal | IMPLEMENTED | idem | minute quota per isolate |
+| Pinned model never replaced; auto fallback traced (`switch`) | IMPLEMENTED | `tests/omnia-routing.test.mjs` | — |
+| Central registry (providers + models, taxonomy) | IMPLEMENTED | registry/providers tests | config-driven (Worker var) |
+| Provider Manager + OpenRouter adapter | IMPLEMENTED, not connected | `tests/omnia-providers.test.mjs` (mocked) | no key, no real call |
+| Simulation mode (no key) | SIMULATED | labelled, zero network calls verified | dev only; refused by preflight |
+| `/api/v1/*` read-only API | IMPLEMENTED | Worker tests | — |
+| Image / video engine contracts (jobs, files, content policy) | IMPLEMENTED (contracts) — engines NOT_IMPLEMENTED | `tests/omnia-engines.test.mjs` | no GPU backend |
+| Any real provider | NOT_IMPLEMENTED | — | needs `OPENROUTER_API_KEY` (cycle B) |
 
 ## Not started
 Automation engine · research engine · data workspace · desktop companion · image/video/3D generation · permission levels L1–L5 runtime.
