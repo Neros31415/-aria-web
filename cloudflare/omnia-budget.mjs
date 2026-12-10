@@ -44,6 +44,11 @@ export function budgetConfig(env = {}) {
   if (!daily.valid) violations.push("invalid_daily_budget");
   const autoTopup = flag(env.OMNIA_AUTO_TOPUP);
   if (autoTopup) violations.push("auto_topup_forbidden");
+  // USD→EUR: accepted only in a plausible band [0.5, 2]; anything else is reported and replaced
+  // by 1. The effective rate is never below 1, so the conversion can only over-estimate spend.
+  const rateRaw = env.OMNIA_EUR_PER_USD;
+  const rateOk = rate.valid && rate.value >= 0.5 && rate.value <= 2;
+  if (rateRaw !== undefined && rateRaw !== null && rateRaw !== "" && !rateOk) violations.push("invalid_eur_per_usd");
   const unknownFlag = flag(env.OMNIA_UNKNOWN_PRICE_ALLOWED);
   if (unknownFlag) violations.push("unknown_price_flag_ignored");
   return {
@@ -53,8 +58,8 @@ export function budgetConfig(env = {}) {
     paidEnabled: flag(env.OMNIA_PAID_ENDPOINTS_ENABLED),
     promotionalEnabled: flag(env.OMNIA_PROMOTIONAL_ENDPOINTS_ENABLED),
     unknownPriceAllowed: false, // an unpriced call cannot be budgeted: always refused
-    // USD→EUR conversion used for budget checks. Default 1.0 deliberately over-estimates EUR spend.
-    eurPerUsd: rate.valid && rate.value > 0 ? rate.value : 1,
+    // USD→EUR conversion used for budget checks (never below 1: over-estimates EUR spend).
+    eurPerUsd: rateOk ? Math.max(1, rate.value) : 1,
     violations
   };
 }
@@ -119,6 +124,8 @@ export function estimateCostUsd(model, { promptTokens = 0, maxTokens = 0, images
   if (access === "FREE_PERMANENT" || access === "LOCAL") return 0;
   const p = model?.pricing;
   if (!pricingNumbers(p)) return null;
+  // An unbounded or invalid quantity cannot be budgeted (e.g. a request without max_tokens).
+  if (![promptTokens, maxTokens, images, seconds].every((v) => Number.isFinite(v) && v >= 0)) return null;
   let usd = 0;
   if (Number.isFinite(p.inputUsdPerM)) usd += (promptTokens * p.inputUsdPerM) / 1e6;
   if (Number.isFinite(p.outputUsdPerM)) usd += (maxTokens * p.outputUsdPerM) / 1e6;
@@ -234,6 +241,9 @@ export async function authorize(env, model, { provider, estimate = {}, now = new
         if (!ledger.durable) return deny("ledger_unavailable");
         if (!ledger.atomic) return deny("ledger_not_atomic");
         const cfg = budgetConfig(env);
+        // A recorded overrun stops every further spend for the period (until the period ends
+        // or a human reviews it): it is never absorbed silently.
+        if ((await ledger.get("budget:overrun:day:" + day))?.at || (await ledger.get("budget:overrun:month:" + month))?.at) return deny("budget_overrun");
         const monthRec = (await ledger.get("budget:month:" + month)) || { spentUsd: 0 };
         // The estimate is written now (inside the exclusive section), so a parallel call sees
         // it; settle() later replaces it with the real cost.
@@ -292,11 +302,28 @@ export async function settle(env, reservation, { actualUsd = null, violation = n
       if (!known) { rec.unverified ||= {}; rec.unverified[reservation.modelId] = (rec.unverified[reservation.modelId] || 0) + 1; }
       await ledger.put(dayK, rec);
     }
+    let daySpent = null, monthSpent = null;
     if (delta !== 0) {
+      daySpent = (await ledger.get(dayK))?.spentUsd ?? null;
       const k = "budget:month:" + reservation.month;
       const rec = (await ledger.get(k)) || { spentUsd: 0 };
       rec.spentUsd = Math.max(0, +(rec.spentUsd + delta).toFixed(6));
       await ledger.put(k, rec);
+      monthSpent = rec.spentUsd;
+    }
+    // No silent overrun: a real cost that crosses a cap is recorded as is, journaled as a
+    // violation, flagged durably (stops further spend) and locks the model in this isolate.
+    if (delta > 0) {
+      const cfg = budgetConfig(env);
+      const over = { daily: daySpent !== null && daySpent * cfg.eurPerUsd > cfg.dailyEur, monthly: monthSpent !== null && monthSpent * cfg.eurPerUsd > cfg.monthlyEur };
+      if (over.daily || over.monthly) {
+        // A more specific lock (identity / pricing violation) is never replaced.
+        if (!localLocks.has(reservation.modelId)) localLocks.set(reservation.modelId, { reason: "budget_overrun", detail: over.monthly ? "monthly" : "daily", at: now.toISOString() });
+        const flagRec = { at: now.toISOString(), model: reservation.modelId, daySpentUsd: daySpent, monthSpentUsd: monthSpent };
+        if (over.daily) await ledger.put("budget:overrun:day:" + reservation.day, flagRec);
+        if (over.monthly) await ledger.put("budget:overrun:month:" + reservation.month, flagRec);
+        await log(ledger, now, { decision: "violation", reason: "budget_overrun", model: reservation.modelId, daily: over.daily, monthly: over.monthly, daySpentUsd: daySpent, monthSpentUsd: monthSpent });
+      }
     }
     return { ok: true };
   };
@@ -315,6 +342,7 @@ export async function budgetStatus(env, { now = new Date() } = {}) {
   const day = (await ledger.get("budget:day:" + dayKey(now))) || { spentUsd: 0, requests: {}, providers: {} };
   const month = (await ledger.get("budget:month:" + monthKey(now))) || { spentUsd: 0 };
   const decisions = ((await ledger.get("budget:log:" + dayKey(now))) || []).slice(-25);
+  const overrun = { daily: !!(await ledger.get("budget:overrun:day:" + dayKey(now)))?.at, monthly: !!(await ledger.get("budget:overrun:month:" + monthKey(now)))?.at };
   return {
     policy: {
       monthlyBudgetEur: cfg.monthlyEur, dailyBudgetEur: cfg.dailyEur, autoTopup: cfg.autoTopup,
@@ -324,6 +352,7 @@ export async function budgetStatus(env, { now = new Date() } = {}) {
     violations: [...cfg.violations, ...(ledger.durable ? [] : ["ledger_not_durable"]), ...(ledger.atomic ? [] : ["ledger_not_atomic"])],
     ledger: { durable: ledger.durable, atomic: ledger.atomic },
     locks: [...localLocks].map(([model, l]) => ({ model, reason: l.reason, detail: l.detail, at: l.at })),
+    overrun,
     today: { date: dayKey(now), spentUsd: day.spentUsd, requests: day.requests, providers: day.providers, unverifiedCost: day.unverified || {} },
     month: { month: monthKey(now), spentUsd: month.spentUsd },
     recentDecisions: decisions

@@ -121,6 +121,15 @@ export function parseCompletion(data, model) {
   return { ok: true, content: typeof msg.content === "string" ? msg.content : null, toolCalls, reasoning, finishReason: choice.finish_reason || null, usage, costUsd: costOf(usage, model.pricing), reportedModel: sanitizeProviderString(data.model) };
 }
 
+const PER_MESSAGE_OVERHEAD_TOKENS = 16;
+/** Upper-bound token estimate for a chat request body (see requestModel). */
+export function estimatePromptAndOutput(body) {
+  const bytes = new TextEncoder().encode(JSON.stringify({ messages: body?.messages ?? null, tools: body?.tools ?? null })).length;
+  const count = Array.isArray(body?.messages) ? body.messages.length : 0;
+  const max = Number(body?.max_tokens);
+  return { promptTokens: bytes + PER_MESSAGE_OVERHEAD_TOKENS * (count + 1), maxTokens: Number.isInteger(max) && max > 0 ? max : NaN };
+}
+
 /** Build the provider request body (model-specific options are opt-in via registry fields). */
 export function buildBody(model, { messages, tools, maxTokens, temperature, stream }) {
   const body = { model: model.modelId, messages: typeof messages === "function" ? messages(model) : messages, max_tokens: Math.min(maxTokens || 900, Number.isFinite(model.maxOutputTokens) ? model.maxOutputTokens : Infinity), temperature, stream: !!stream };
@@ -147,8 +156,11 @@ export async function requestModel(env, model, body, { fetchImpl = fetch, onAtte
   const provider = providerOf(model);
   const bound = keyEndpointIssue(model, provider ? [provider] : []);
   if (bound) { const refusal = { id: model.id, n: 0, status: bound, code: bound }; onAttempt?.(refusal); return { ok: false, error: { code: bound, retryable: false, skipModel: true }, skipModel: true, attempts: [refusal] }; }
-  const promptChars = JSON.stringify(body.messages || "").length;
-  const estimate = { promptTokens: Math.ceil(promptChars / 3.5), maxTokens: Number(body.max_tokens) || 0 };
+  // Conservative estimate (upper bound): byte-level tokenizers emit at most one token per UTF-8
+  // byte, so the bytes of everything the provider reads as prompt (messages AND tool schemas)
+  // plus a per-message template allowance bound the prompt tokens. max_tokens must be a positive
+  // integer, otherwise the output (and the cost) is unbounded and the estimate is refused.
+  const estimate = estimatePromptAndOutput(body);
   const gate = await authorize(env, model, { provider, estimate });
   if (!gate.ok) {
     const refusal = { id: model.id, n: 0, status: "budget_refused", code: gate.reason };

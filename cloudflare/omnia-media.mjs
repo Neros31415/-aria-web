@@ -98,7 +98,7 @@ export async function handleMedia(kind, body, env, { fetchImpl = fetch, journal,
   for (const model of models.slice(0, 3)) {
     try {
       // Budget Guard right before the provider call.
-      const gate = await authorize(env, model, { provider: providerOf(model), estimate: { images: kind === "image-generation" ? body.n || 1 : 0, promptTokens: Math.ceil(String(body.prompt || body.text || "").length / 3.5) } });
+      const gate = await authorize(env, model, { provider: providerOf(model), estimate: { images: kind === "image-generation" ? body.n || 1 : 0, promptTokens: new TextEncoder().encode(String(body.prompt || body.text || "")).length + 16 } });
       if (!gate.ok) { attempts.push({ id: model.id, status: "budget_refused", code: gate.reason }); if (sel.mode === "pinned") break; continue; }
       // V5: every media call is bounded (model.timeoutMs, default 60 s) and aborted at the deadline,
       // body download included; a timed-out call is settled with an unknown cost.
